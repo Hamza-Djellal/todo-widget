@@ -12,6 +12,12 @@
 
 A minimal, fully interactive desktop widget for GNOME Shell that displays and manages tasks from a plain-text todo file directly on your desktop.
 
+<p align="center">
+  <a href="https://extensions.gnome.org/extension/10091/todo-widget/">
+    <img src="https://raw.githubusercontent.com/andyholmes/gnome-shell-extensions-badge/master/get-it-on-ego.svg?sanitize=true" alt="Get it on GNOME Extensions" height="80">
+  </a>
+</p>
+
 ---
 
 ## Features
@@ -31,6 +37,10 @@ A minimal, fully interactive desktop widget for GNOME Shell that displays and ma
 ---
 
 ## Installation
+
+### From GNOME Extensions (Recommended)
+
+Install directly from the [GNOME Shell Extensions page](https://extensions.gnome.org/extension/10091/todo-widget/) or search for **Todo Widget** in the **Extension Manager** app.
 
 ### From Source
 
