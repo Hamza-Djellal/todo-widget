@@ -1,4 +1,5 @@
 import Adw from 'gi://Adw';
+import Gdk from 'gi://Gdk';
 import Gio from 'gi://Gio';
 import Gtk from 'gi://Gtk';
 import GLib from 'gi://GLib';
@@ -149,42 +150,163 @@ function getSmartKeywordIcon(projectName: string): string {
 
 export default class TodoWidgetPreferences extends ExtensionPreferences {
   private _settings!: Gio.Settings;
-  private _bgColorRow!: Adw.EntryRow;
-  private _borderColorRow!: Adw.EntryRow;
-  private _textColorRow!: Adw.EntryRow;
-  private _headerColorRow!: Adw.EntryRow;
 
   async fillPreferencesWindow(window: Adw.PreferencesWindow): Promise<void> {
     this._settings = this.getSettings();
+    window.set_default_size(600, 680);
 
     window.connect('close-request', () => {
       this._settings = null as any;
-      this._bgColorRow = null as any;
-      this._borderColorRow = null as any;
-      this._textColorRow = null as any;
-      this._headerColorRow = null as any;
     });
 
-    const page = new Adw.PreferencesPage();
+    this._buildGeneralPage(window);
+    this._buildAppearancePage(window);
+    this._buildProjectsPage(window);
+  }
+
+  private _buildGeneralPage(window: Adw.PreferencesWindow): void {
+    const page = new Adw.PreferencesPage({
+      title: 'General',
+      icon_name: 'preferences-system-symbolic',
+    });
     window.add(page);
 
-    // Group 1: Appearance
-    const appearanceGroup = new Adw.PreferencesGroup({
-      title: 'Appearance',
-      description: 'Customize the styling and theme of the widget.',
+    // Group: Widget
+    const widgetGroup = new Adw.PreferencesGroup({
+      title: 'Widget',
     });
-    page.add(appearanceGroup);
+    page.add(widgetGroup);
 
-    // Themes dropdown (includes System theme)
+    widgetGroup.add(
+      this._createSwitchRow(
+        'always-on-top',
+        'Always on Top',
+        'Keep widget above windows (recommended on Ubuntu/Wayland)',
+        'view-pin-symbolic',
+      ),
+    );
+    widgetGroup.add(
+      this._createSwitchRow(
+        'lock-position',
+        'Lock Position',
+        'Disable drag-and-drop repositioning on the desktop',
+        'changes-prevent-symbolic',
+      ),
+    );
+    widgetGroup.add(
+      this._createShortcutRow(
+        window,
+        'shortcut-add-task',
+        'Quick Add Shortcut',
+        'Global shortcut to open and focus the add task input',
+        'input-keyboard-symbolic',
+      ),
+    );
+    widgetGroup.add(
+      this._createSubpageRow(
+        window,
+        'Position and Size',
+        'Width limit and exact screen coordinates',
+        'preferences-desktop-display-symbolic',
+        (subPage) => {
+          const sizeGroup = new Adw.PreferencesGroup({ title: 'Dimensions' });
+          sizeGroup.add(
+            this._createSpinRow(
+              'widget-max-width',
+              'Maximum Width',
+              'Max widget width in pixels before wrapping long lines',
+              280,
+              1000,
+              10,
+              'view-fullscreen-symbolic',
+            ),
+          );
+          subPage.add(sizeGroup);
+
+          const posGroup = new Adw.PreferencesGroup({
+            title: 'Screen Coordinates',
+            description: 'Percentage of primary monitor width and height.',
+          });
+          posGroup.add(
+            this._createSpinRow('position-x', 'X Position (%)', 'Horizontal position', 0, 100, 1),
+          );
+          posGroup.add(
+            this._createSpinRow('position-y', 'Y Position (%)', 'Vertical position', 0, 100, 1),
+          );
+          subPage.add(posGroup);
+        },
+      ),
+    );
+
+    // Group: Tasks and File
+    const tasksGroup = new Adw.PreferencesGroup({
+      title: 'Tasks and File',
+    });
+    page.add(tasksGroup);
+
+    tasksGroup.add(
+      this._createFilePathRow(window, 'todo-file-path', 'Todo File Path', 'document-open-symbolic'),
+    );
+    tasksGroup.add(
+      this._createSwitchRow(
+        'show-completed',
+        'Show Completed Tasks',
+        'Display checked-off tasks in the list',
+        'object-select-symbolic',
+      ),
+    );
+
+    const behaviorKeys = ['cross', 'delete'];
+    const completedBehaviorRow = new Adw.ComboRow({
+      title: 'Completed Task Action',
+      subtitle: 'What happens when a task is checked off',
+      model: Gtk.StringList.new(['Cross out task (todo.txt style)', 'Delete task immediately']),
+    });
+    this._addLeadingIcon(completedBehaviorRow, 'edit-clear-symbolic');
+    const behaviorIndex = behaviorKeys.indexOf(this._settings.get_string('completed-behavior'));
+    if (behaviorIndex !== -1) {
+      completedBehaviorRow.selected = behaviorIndex;
+    }
+    completedBehaviorRow.connect('notify::selected', () => {
+      this._settings.set_string('completed-behavior', behaviorKeys[completedBehaviorRow.selected]);
+    });
+    tasksGroup.add(completedBehaviorRow);
+
+    tasksGroup.add(
+      this._createSpinRow(
+        'update-interval',
+        'Sync Interval (ms)',
+        'Fallback polling interval in milliseconds (0 to disable)',
+        0,
+        3600000,
+        1000,
+        'view-refresh-symbolic',
+      ),
+    );
+  }
+
+  private _buildAppearancePage(window: Adw.PreferencesWindow): void {
+    const page = new Adw.PreferencesPage({
+      title: 'Appearance',
+      icon_name: 'applications-graphics-symbolic',
+    });
+    window.add(page);
+
+    // Group: Theme
+    const themeGroup = new Adw.PreferencesGroup({
+      title: 'Theme',
+    });
+    page.add(themeGroup);
+
     const themeKeys = ['system', 'dark', 'light', 'dracula', 'nord', 'gruvbox', 'custom'];
     const themeRow = new Adw.ComboRow({
       title: 'Theme Preset',
-      subtitle: 'Select a theme preset or use a custom one',
+      subtitle: 'Select a preset palette or customize colors',
       model: Gtk.StringList.new(['System', 'Dark', 'Light', 'Dracula', 'Nord', 'Gruvbox', 'Custom']),
     });
+    this._addLeadingIcon(themeRow, 'preferences-color-symbolic');
 
-    const currentTheme = this._settings.get_string('theme');
-    const currentIndex = themeKeys.indexOf(currentTheme);
+    const currentIndex = themeKeys.indexOf(this._settings.get_string('theme'));
     if (currentIndex !== -1) {
       themeRow.selected = currentIndex;
     }
@@ -200,94 +322,144 @@ export default class TodoWidgetPreferences extends ExtensionPreferences {
           this._settings.set_string('border-color', themeColors.border);
           this._settings.set_string('text-color', themeColors.text);
           this._settings.set_string('header-color', themeColors.header);
-
-          if (this._bgColorRow) this._bgColorRow.text = themeColors.bg;
-          if (this._borderColorRow) this._borderColorRow.text = themeColors.border;
-          if (this._textColorRow) this._textColorRow.text = themeColors.text;
-          if (this._headerColorRow) this._headerColorRow.text = themeColors.header;
         }
       }
     });
-    appearanceGroup.add(themeRow);
+    themeGroup.add(themeRow);
 
-    // Custom Color Entries
-    this._bgColorRow = this._createColorRow('background-color', 'Custom Background Color', 'RGBA format (e.g. rgba(0,0,0,0.8))');
-    this._borderColorRow = this._createColorRow('border-color', 'Custom Border Color', 'RGBA format');
-    this._textColorRow = this._createColorRow('text-color', 'Custom Text Color', 'RGBA format');
-    this._headerColorRow = this._createColorRow('header-color', 'Custom Header Color', 'RGBA format (header title and icons)');
+    themeGroup.add(
+      this._createSubpageRow(
+        window,
+        'Custom Colors',
+        'Background, border, text, and header RGBA colors',
+        'color-select-symbolic',
+        (subPage) => {
+          const colorsGroup = new Adw.PreferencesGroup({
+            title: 'Custom Palette',
+            description: 'Editing any color automatically switches the theme preset to Custom.',
+          });
+          const syncThemeDropdown = () => {
+            themeRow.selected = themeKeys.indexOf('custom');
+          };
+          colorsGroup.add(
+            this._createColorRow('background-color', 'Background Color (RGBA)', syncThemeDropdown),
+          );
+          colorsGroup.add(
+            this._createColorRow('border-color', 'Border Color (RGBA)', syncThemeDropdown),
+          );
+          colorsGroup.add(
+            this._createColorRow('text-color', 'Text Color (RGBA)', syncThemeDropdown),
+          );
+          colorsGroup.add(
+            this._createColorRow('header-color', 'Header Color (RGBA)', syncThemeDropdown),
+          );
+          subPage.add(colorsGroup);
+        },
+      ),
+    );
 
-    appearanceGroup.add(this._bgColorRow);
-    appearanceGroup.add(this._borderColorRow);
-    appearanceGroup.add(this._textColorRow);
-    appearanceGroup.add(this._headerColorRow);
+    // Group: Layout and Style
+    const styleGroup = new Adw.PreferencesGroup({
+      title: 'Layout and Style',
+    });
+    page.add(styleGroup);
 
-    appearanceGroup.add(this._createSpinRow('border-radius', 'Border Radius', 'Corner radius in pixels', 0, 50, 1));
-    appearanceGroup.add(this._createSpinRow('padding-horizontal', 'Horizontal Padding', 'Left and right padding in pixels', 0, 100, 1));
-    appearanceGroup.add(this._createSpinRow('padding-vertical', 'Vertical Padding', 'Top and bottom padding in pixels', 0, 100, 1));
-    appearanceGroup.add(this._createSpinRow('label-font-size', 'Font Size', 'Size of task text in pixels', 8, 48, 1));
+    styleGroup.add(
+      this._createSpinRow(
+        'label-font-size',
+        'Font Size',
+        'Task text size in pixels',
+        8,
+        48,
+        1,
+        'font-x-generic-symbolic',
+      ),
+    );
+    styleGroup.add(
+      this._createSwitchRow(
+        'wrap-tasks',
+        'Wrap Long Tasks',
+        'Wrap long lines onto multiple rows instead of truncating',
+        'format-justify-left-symbolic',
+      ),
+    );
+    styleGroup.add(
+      this._createSwitchRow(
+        'show-badges',
+        'Priority and Due Badges',
+        'Turn (A)-(Z) priorities and due:... dates into colored pills',
+        'starred-symbolic',
+      ),
+    );
+    styleGroup.add(
+      this._createSwitchRow(
+        'enable-animations',
+        'Smooth Animations',
+        'Animate task completion, tooltips, and add-task drawer',
+        'media-playback-start-symbolic',
+      ),
+    );
+    styleGroup.add(
+      this._createSubpageRow(
+        window,
+        'Padding and Corners',
+        'Border radius and horizontal/vertical spacing',
+        'view-grid-symbolic',
+        (subPage) => {
+          const spacingGroup = new Adw.PreferencesGroup({ title: 'Shape and Spacing' });
+          spacingGroup.add(
+            this._createSpinRow(
+              'border-radius',
+              'Border Radius',
+              'Corner radius in pixels',
+              0,
+              50,
+              1,
+            ),
+          );
+          spacingGroup.add(
+            this._createSpinRow(
+              'padding-horizontal',
+              'Horizontal Padding',
+              'Left and right padding in pixels',
+              0,
+              100,
+              1,
+            ),
+          );
+          spacingGroup.add(
+            this._createSpinRow(
+              'padding-vertical',
+              'Vertical Padding',
+              'Top and bottom padding in pixels',
+              0,
+              100,
+              1,
+            ),
+          );
+          subPage.add(spacingGroup);
+        },
+      ),
+    );
+  }
 
-    // Group 2: Behavior & Position
-    const behaviorGroup = new Adw.PreferencesGroup({
-      title: 'Behavior & Positioning',
-      description: 'Configure interaction and file settings.',
+  private _buildProjectsPage(window: Adw.PreferencesWindow): void {
+    const page = new Adw.PreferencesPage({
+      title: 'Projects',
+      icon_name: 'folder-symbolic',
     });
-    page.add(behaviorGroup);
+    window.add(page);
 
-    // Lock position row (SwitchRow)
-    const lockPositionRow = new Adw.SwitchRow({
-      title: 'Lock Widget Position',
-      subtitle: 'Disable drag-and-drop to prevent accidental moves on the desktop',
-      active: this._settings.get_boolean('lock-position'),
+    // Group: Sidebar
+    const sidebarGroup = new Adw.PreferencesGroup({
+      title: 'Sidebar',
     });
-    lockPositionRow.connect('notify::active', () => {
-      this._settings.set_boolean('lock-position', lockPositionRow.active);
-    });
-    behaviorGroup.add(lockPositionRow);
+    page.add(sidebarGroup);
 
-    // Always on top row (SwitchRow)
-    const alwaysOnTopRow = new Adw.SwitchRow({
-      title: 'Always on Top',
-      subtitle: 'Keep widget above application windows (recommended on Ubuntu/Wayland if desktop icons block clicks)',
-      active: this._settings.get_boolean('always-on-top'),
-    });
-    alwaysOnTopRow.connect('notify::active', () => {
-      this._settings.set_boolean('always-on-top', alwaysOnTopRow.active);
-    });
-    behaviorGroup.add(alwaysOnTopRow);
-
-    // Show Completed tasks (SwitchRow)
-    const showCompletedRow = new Adw.SwitchRow({
-      title: 'Show Completed Tasks',
-      subtitle: 'Display checked-off tasks in the list',
-      active: this._settings.get_boolean('show-completed'),
-    });
-    showCompletedRow.connect('notify::active', () => {
-      this._settings.set_boolean('show-completed', showCompletedRow.active);
-    });
-    behaviorGroup.add(showCompletedRow);
-
-    // Completed task behavior (ComboRow)
-    const completedBehaviorRow = new Adw.ComboRow({
-      title: 'Completed Task Action',
-      subtitle: 'What happens when a task is checked off',
-      model: Gtk.StringList.new(['Cross out task (todo.txt style)', 'Delete task immediately']),
-    });
-    const behaviorKeys = ['cross', 'delete'];
-    const currentBehavior = this._settings.get_string('completed-behavior');
-    const behaviorIndex = behaviorKeys.indexOf(currentBehavior);
-    if (behaviorIndex !== -1) {
-      completedBehaviorRow.selected = behaviorIndex;
-    }
-    completedBehaviorRow.connect('notify::selected', () => {
-      this._settings.set_string('completed-behavior', behaviorKeys[completedBehaviorRow.selected]);
-    });
-    behaviorGroup.add(completedBehaviorRow);
-
-    // Projects sidebar mode (ComboRow)
     const projectModeKeys = ['icon', 'both', 'text', 'off'];
     const projectModeRow = new Adw.ComboRow({
-      title: 'Projects Sidebar Mode',
-      subtitle: 'Display style for grouping tasks by project on the left',
+      title: 'Sidebar Mode',
+      subtitle: 'Display style for grouping tasks by #project tags',
       model: Gtk.StringList.new([
         'Icons Only (Compact)',
         'Icons and Text',
@@ -295,38 +467,23 @@ export default class TodoWidgetPreferences extends ExtensionPreferences {
         'Disabled (Off)',
       ]),
     });
-    const currentMode = this._settings.get_string('projects-mode');
-    const modeIndex = projectModeKeys.indexOf(currentMode);
+    this._addLeadingIcon(projectModeRow, 'view-list-symbolic');
+    const modeIndex = projectModeKeys.indexOf(this._settings.get_string('projects-mode'));
     if (modeIndex !== -1) {
       projectModeRow.selected = modeIndex;
     }
     projectModeRow.connect('notify::selected', () => {
       this._settings.set_string('projects-mode', projectModeKeys[projectModeRow.selected]);
     });
-    behaviorGroup.add(projectModeRow);
+    sidebarGroup.add(projectModeRow);
 
-    // File path and interval
-    behaviorGroup.add(this._createFilePathRow(window, 'todo-file-path', 'Todo File Path'));
-    behaviorGroup.add(this._createSpinRow('update-interval', 'Fallback Update Interval', 'Refresh time in milliseconds (0 to disable)', 0, 3600000, 1000));
-
-    // Fine-tuned manual position adjustment
-    const positionGroup = new Adw.PreferencesGroup({
-      title: 'Manual Position Fine-tuning',
-      description: 'Coordinates as percentage of the screen width and height.',
-    });
-    page.add(positionGroup);
-
-    positionGroup.add(this._createSpinRow('position-x', 'X Position (%)', 'Horizontal desktop coordinates', 0, 100, 1));
-    positionGroup.add(this._createSpinRow('position-y', 'Y Position (%)', 'Vertical desktop coordinates', 0, 100, 1));
-
-    // Group 4: Project Icons
+    // Group: Project Icons
     const projectIconsGroup = new Adw.PreferencesGroup({
       title: 'Project Icons',
-      description: 'Choose custom icons for your projects. Default icons match keywords automatically.',
+      description: 'Customize icons for projects found in your todo file.',
     });
     page.add(projectIconsGroup);
 
-    // Read projects from todo-file-path
     let filePath = this._settings.get_string('todo-file-path') || '~/todo.txt';
     if (filePath.startsWith('~')) {
       filePath = GLib.get_home_dir() + filePath.slice(1);
@@ -337,8 +494,14 @@ export default class TodoWidgetPreferences extends ExtensionPreferences {
       const file = Gio.File.new_for_path(filePath);
       const [success, contents] = file.load_contents(null);
       if (success) {
-        const text = new TextDecoder('utf-8').decode(contents);
-        const matches = text.match(/(?:^|\s)[#+]([A-Za-z0-9_\-]+)/g);
+        const text = new TextDecoder('utf-8')
+          .decode(contents)
+          .replace(/\{[\s\S]*?\}/g, ' ');
+        const mainLines = text
+          .split(/\r?\n/)
+          .filter((line) => !/^[\t ]/.test(line))
+          .join('\n');
+        const matches = mainLines.match(/(?:^|\s)(?<![\\/])[#+]([A-Za-z0-9_\-]+)/g);
         if (matches) {
           matches.forEach((m) => {
             const p = m.trim().replace(/^[#+]/, '');
@@ -359,13 +522,13 @@ export default class TodoWidgetPreferences extends ExtensionPreferences {
       customIcons = {};
     }
 
-    const saveCustomIcon = (projName: string, iconId: string) => {
-      customIcons[projName] = iconId;
-      this._settings.set_string('custom-project-icons', JSON.stringify(customIcons));
-    };
-
     const iconLabels = AVAILABLE_ICONS.map((i) => i.label);
     const iconIds = AVAILABLE_ICONS.map((i) => i.id);
+
+    const customMappingRow = new Adw.EntryRow({
+      title: 'Manual Icon Mappings (JSON)',
+      text: this._settings.get_string('custom-project-icons') || '{}',
+    });
 
     projectsList.forEach((proj) => {
       const currentIcon = customIcons[proj] || getSmartKeywordIcon(proj);
@@ -376,24 +539,36 @@ export default class TodoWidgetPreferences extends ExtensionPreferences {
 
       const row = new Adw.ComboRow({
         title: proj,
-        subtitle: `Icon for ${proj}`,
         model: Gtk.StringList.new(iconLabels),
         selected: selectedIndex,
       });
+      const previewIcon = new Gtk.Image({ icon_name: iconIds[selectedIndex] });
+      row.add_prefix(previewIcon);
 
       row.connect('notify::selected', () => {
         const chosenIcon = iconIds[row.selected];
-        saveCustomIcon(proj, chosenIcon);
+        previewIcon.icon_name = chosenIcon;
+        customIcons[proj] = chosenIcon;
+        const json = JSON.stringify(customIcons);
+        this._settings.set_string('custom-project-icons', json);
+        customMappingRow.text = json;
       });
 
       projectIconsGroup.add(row);
     });
 
-    // Custom manual overrides entry
-    const customMappingRow = new Adw.EntryRow({
-      title: 'Manual Icon Mappings (JSON)',
-      text: this._settings.get_string('custom-project-icons') || '{}',
+    // Group: Advanced
+    const advancedGroup = new Adw.PreferencesGroup({
+      title: 'Advanced',
     });
+    page.add(advancedGroup);
+
+    const expander = new Adw.ExpanderRow({
+      title: 'Custom Icon JSON',
+      subtitle: 'Edit raw project-to-icon name overrides directly',
+    });
+    this._addLeadingIcon(expander, 'text-x-generic-symbolic');
+
     customMappingRow.connect('changed', () => {
       try {
         JSON.parse(customMappingRow.text);
@@ -402,10 +577,177 @@ export default class TodoWidgetPreferences extends ExtensionPreferences {
         // Invalid JSON, don't write
       }
     });
-    projectIconsGroup.add(customMappingRow);
+    expander.add_row(customMappingRow);
+    advancedGroup.add(expander);
   }
 
-  private _createColorRow(key: string, title: string, subtitle: string): Adw.EntryRow {
+  private _addLeadingIcon(row: Adw.PreferencesRow, iconName?: string): void {
+    if (!iconName) return;
+    const icon = new Gtk.Image({ icon_name: iconName });
+    if (typeof (row as any).add_prefix === 'function') {
+      (row as any).add_prefix(icon);
+    }
+  }
+
+  private _createSubpageRow(
+    window: Adw.PreferencesWindow,
+    title: string,
+    subtitle: string,
+    iconName: string,
+    buildContent: (subPage: Adw.PreferencesPage) => void,
+  ): Adw.ActionRow {
+    const row = new Adw.ActionRow({
+      title,
+      subtitle,
+      activatable: true,
+    });
+    this._addLeadingIcon(row, iconName);
+    row.add_suffix(new Gtk.Image({ icon_name: 'go-next-symbolic' }));
+
+    row.connect('activated', () => {
+      const subPage = new Adw.PreferencesPage();
+      buildContent(subPage);
+
+      const toolbarView = new Adw.ToolbarView();
+      toolbarView.add_top_bar(new Adw.HeaderBar());
+      toolbarView.set_content(subPage);
+
+      const navPage = new Adw.NavigationPage({
+        title,
+        child: toolbarView,
+      });
+      window.push_subpage(navPage);
+    });
+
+    return row;
+  }
+
+  private _createSwitchRow(
+    key: string,
+    title: string,
+    subtitle: string,
+    iconName?: string,
+  ): Adw.SwitchRow {
+    const row = new Adw.SwitchRow({
+      title,
+      subtitle,
+      active: this._settings.get_boolean(key),
+    });
+    this._addLeadingIcon(row, iconName);
+    row.connect('notify::active', () => {
+      this._settings.set_boolean(key, row.active);
+    });
+    return row;
+  }
+
+  private _createShortcutRow(
+    window: Adw.PreferencesWindow,
+    key: string,
+    title: string,
+    subtitle: string,
+    iconName?: string,
+  ): Adw.ActionRow {
+    const row = new Adw.ActionRow({
+      title,
+      subtitle,
+      activatable: true,
+    });
+    this._addLeadingIcon(row, iconName);
+
+    const currentAccels = this._settings.get_strv(key);
+    const shortcutLabel = new Gtk.ShortcutLabel({
+      accelerator: currentAccels.length > 0 ? currentAccels[0] : '',
+      disabled_text: 'Disabled',
+      valign: Gtk.Align.CENTER,
+    });
+    row.add_suffix(shortcutLabel);
+
+    const clearButton = new Gtk.Button({
+      icon_name: 'edit-clear-symbolic',
+      tooltip_text: 'Disable Shortcut',
+      valign: Gtk.Align.CENTER,
+      css_classes: ['flat'],
+      visible: currentAccels.length > 0,
+    });
+    clearButton.connect('clicked', () => {
+      this._settings.set_strv(key, []);
+      shortcutLabel.accelerator = '';
+      clearButton.visible = false;
+    });
+    row.add_suffix(clearButton);
+
+    row.connect('activated', () => {
+      const dialog = new Adw.Window({
+        title: 'Set Shortcut',
+        transient_for: window,
+        modal: true,
+        default_width: 360,
+        default_height: 180,
+        resizable: false,
+      });
+
+      const box = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        spacing: 12,
+        margin_top: 24,
+        margin_bottom: 24,
+        margin_start: 24,
+        margin_end: 24,
+        valign: Gtk.Align.CENTER,
+      });
+
+      const promptLabel = new Gtk.Label({
+        label: 'Press a new shortcut combination…',
+        css_classes: ['title-3'],
+      });
+      const hintLabel = new Gtk.Label({
+        label: 'Press Backspace to clear or Escape to cancel',
+        css_classes: ['dim-label'],
+      });
+
+      box.append(promptLabel);
+      box.append(hintLabel);
+      dialog.set_content(box);
+
+      const keyController = new Gtk.EventControllerKey();
+      keyController.connect('key-pressed', (_ctrl, keyval, _keycode, state) => {
+        const mask = state & Gtk.accelerator_get_default_mod_mask();
+
+        if (keyval === Gdk.KEY_Escape && mask === 0) {
+          dialog.close();
+          return true;
+        }
+
+        if (keyval === Gdk.KEY_BackSpace && mask === 0) {
+          this._settings.set_strv(key, []);
+          shortcutLabel.accelerator = '';
+          clearButton.visible = false;
+          dialog.close();
+          return true;
+        }
+
+        if (!Gtk.accelerator_valid(keyval, mask)) {
+          return true;
+        }
+
+        const accel = Gtk.accelerator_name(keyval, mask);
+        if (accel) {
+          this._settings.set_strv(key, [accel]);
+          shortcutLabel.accelerator = accel;
+          clearButton.visible = true;
+          dialog.close();
+        }
+        return true;
+      });
+
+      dialog.add_controller(keyController);
+      dialog.present();
+    });
+
+    return row;
+  }
+
+  private _createColorRow(key: string, title: string, onChanged?: () => void): Adw.EntryRow {
     const row = new Adw.EntryRow({
       title,
       text: this._settings.get_string(key),
@@ -414,6 +756,7 @@ export default class TodoWidgetPreferences extends ExtensionPreferences {
     row.connect('changed', () => {
       this._settings.set_string(key, row.text);
       this._settings.set_string('theme', 'custom');
+      onChanged?.();
     });
 
     return row;
@@ -426,6 +769,7 @@ export default class TodoWidgetPreferences extends ExtensionPreferences {
     min: number,
     max: number,
     step: number,
+    iconName?: string,
   ): Adw.SpinRow {
     let currentValue = 0;
     const variantType = this._settings.get_value(key).get_type_string();
@@ -446,6 +790,7 @@ export default class TodoWidgetPreferences extends ExtensionPreferences {
         value: currentValue,
       }),
     });
+    this._addLeadingIcon(row, iconName);
 
     row.connect('notify::value', () => {
       if (variantType === 'd') {
@@ -458,11 +803,17 @@ export default class TodoWidgetPreferences extends ExtensionPreferences {
     return row;
   }
 
-  private _createFilePathRow(window: Adw.PreferencesWindow, key: string, title: string): Adw.EntryRow {
+  private _createFilePathRow(
+    window: Adw.PreferencesWindow,
+    key: string,
+    title: string,
+    iconName?: string,
+  ): Adw.EntryRow {
     const row = new Adw.EntryRow({
       title,
       text: this._settings.get_string(key),
     });
+    this._addLeadingIcon(row, iconName);
 
     row.connect('apply', () => {
       this._settings.set_string(key, row.text);

@@ -3,6 +3,9 @@ import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Clutter from 'gi://Clutter';
+import Pango from 'gi://Pango';
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
@@ -75,12 +78,340 @@ function logError(msg: string, err?: any): void {
   console.error(msg, err);
 }
 
+interface TodoBlock {
+  taskIndex: number;
+  startLine: number;
+  endLine: number;
+  rawText: string;
+}
+
 interface TodoTask {
   originalIndex: number;
   rawLine: string;
+  editableText: string;
   isCompleted: boolean;
   text: string;
+  notes: string;
   projects: string[];
+  priority: string | null;
+  dueDate: string | null;
+}
+
+interface DueBadgeInfo {
+  label: string;
+  styleClass: string;
+}
+
+function countBraceDelta(line: string): number {
+  let delta = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '\\' && i + 1 < line.length) {
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      delta++;
+    } else if (ch === '}') {
+      delta--;
+    }
+  }
+  return delta;
+}
+
+const NOTE_INDENT = '    ';
+
+function isIndentedNoteLine(rawLine: string): boolean {
+  return /^[\t ]+\S/.test(rawLine);
+}
+
+function splitTodoBlocks(rawLines: string[]): TodoBlock[] {
+  const blocks: TodoBlock[] = [];
+  let startLine = -1;
+  let blockLines: string[] = [];
+  let lastContentEndLine = -1;
+  let pendingBlankLines: string[] = [];
+  let braceDepth = 0;
+
+  const flushBlock = () => {
+    if (startLine === -1 || blockLines.length === 0) return;
+    blocks.push({
+      taskIndex: blocks.length,
+      startLine,
+      endLine: lastContentEndLine,
+      rawText: blockLines.join('\n').trim(),
+    });
+    startLine = -1;
+    blockLines = [];
+    lastContentEndLine = -1;
+    pendingBlankLines = [];
+    braceDepth = 0;
+  };
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawLine = rawLines[i].replace(/\r$/, '');
+    const trimmed = rawLine.trim();
+
+    if (startLine === -1) {
+      if (trimmed.length === 0) continue;
+      startLine = i;
+      blockLines = [rawLine];
+      lastContentEndLine = i;
+      pendingBlankLines = [];
+      braceDepth = Math.max(0, countBraceDelta(rawLine));
+      continue;
+    }
+
+    if (braceDepth > 0) {
+      blockLines.push(rawLine);
+      if (trimmed.length > 0) {
+        lastContentEndLine = i;
+      }
+      braceDepth = Math.max(0, braceDepth + countBraceDelta(rawLine));
+      continue;
+    }
+
+    if (trimmed.length === 0) {
+      pendingBlankLines.push(rawLine);
+      continue;
+    }
+
+    if (isIndentedNoteLine(rawLine)) {
+      if (pendingBlankLines.length > 0) {
+        blockLines.push(...pendingBlankLines);
+        pendingBlankLines = [];
+      }
+      blockLines.push(rawLine);
+      lastContentEndLine = i;
+      continue;
+    }
+
+    flushBlock();
+    startLine = i;
+    blockLines = [rawLine];
+    lastContentEndLine = i;
+    braceDepth = Math.max(0, countBraceDelta(rawLine));
+  }
+
+  flushBlock();
+  return blocks;
+}
+
+function unindentNoteLines(rawNote: string): string {
+  const lines = rawNote.replace(/\r\n/g, '\n').split('\n');
+  while (lines.length > 0 && lines[0].trim().length === 0) {
+    lines.shift();
+  }
+  while (lines.length > 0 && lines[lines.length - 1].trim().length === 0) {
+    lines.pop();
+  }
+  if (lines.length === 0) return '';
+
+  let minIndent = Infinity;
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    const match = line.match(/^[\t ]*/);
+    const indentLen = match ? match[0].length : 0;
+    if (indentLen < minIndent) {
+      minIndent = indentLen;
+    }
+  }
+  if (!Number.isFinite(minIndent) || minIndent <= 0) {
+    return lines.map((l) => l.trimEnd()).join('\n');
+  }
+  return lines
+    .map((l) => (l.trim().length === 0 ? '' : l.slice(minIndent).trimEnd()))
+    .join('\n');
+}
+
+interface ExtractedTaskParts {
+  outsideText: string;
+  noteText: string;
+  usedBraces: boolean;
+}
+
+function extractBraceNote(rawTaskText: string): ExtractedTaskParts {
+  let openIdx = -1;
+  for (let i = 0; i < rawTaskText.length; i++) {
+    const ch = rawTaskText[i];
+    if (ch === '\\' && i + 1 < rawTaskText.length) {
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      openIdx = i;
+      break;
+    }
+  }
+
+  if (openIdx === -1) {
+    return {
+      outsideText: rawTaskText,
+      noteText: '',
+      usedBraces: false,
+    };
+  }
+
+  let depth = 0;
+  let closeIdx = -1;
+  for (let i = openIdx; i < rawTaskText.length; i++) {
+    const ch = rawTaskText[i];
+    if (ch === '\\' && i + 1 < rawTaskText.length) {
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+
+  const before = rawTaskText.slice(0, openIdx).trim();
+  const rawInside =
+    closeIdx !== -1
+      ? rawTaskText.slice(openIdx + 1, closeIdx)
+      : rawTaskText.slice(openIdx + 1);
+  const after = closeIdx !== -1 ? rawTaskText.slice(closeIdx + 1).trim() : '';
+
+  const outsideParts: string[] = [];
+  if (before.length > 0) outsideParts.push(before);
+  if (after.length > 0) outsideParts.push(after);
+
+  const noteText = rawInside.includes('\n') ? unindentNoteLines(rawInside) : rawInside.trim();
+
+  return {
+    outsideText: outsideParts.join(' '),
+    noteText,
+    usedBraces: true,
+  };
+}
+
+function splitTaskNote(rawTaskText: string): ExtractedTaskParts {
+  const lines = rawTaskText.replace(/\r\n/g, '\n').split('\n');
+  const line0BraceDelta = countBraceDelta(lines[0]);
+
+  if (lines.length > 1 && line0BraceDelta === 0) {
+    return {
+      outsideText: lines[0].trim(),
+      noteText: unindentNoteLines(lines.slice(1).join('\n')),
+      usedBraces: false,
+    };
+  }
+
+  const braceExtracted = extractBraceNote(rawTaskText);
+  if (braceExtracted.usedBraces) {
+    return braceExtracted;
+  }
+
+  const expanded = rawTaskText.replace(/\\n/g, '\n');
+  if (expanded.includes('\n')) {
+    const expLines = expanded.split('\n');
+    return {
+      outsideText: expLines[0].trim(),
+      noteText: unindentNoteLines(expLines.slice(1).join('\n')),
+      usedBraces: false,
+    };
+  }
+
+  return {
+    outsideText: rawTaskText,
+    noteText: '',
+    usedBraces: false,
+  };
+}
+
+function serializeTaskText(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, '\n').trim();
+  if (normalized.length === 0) return '';
+
+  const expanded = normalized.replace(/\\n/g, '\n');
+  const lines = expanded.split('\n');
+  if (lines.length <= 1) {
+    return expanded.trim();
+  }
+
+  const mainLine = lines[0].trim();
+  const cleanNote = unindentNoteLines(lines.slice(1).join('\n'));
+  if (cleanNote.length === 0) {
+    return mainLine;
+  }
+
+  const indentedNotes = cleanNote
+    .split('\n')
+    .map((l) => (l.length > 0 ? `${NOTE_INDENT}${l}` : ''))
+    .join('\n');
+
+  return mainLine.length > 0 ? `${mainLine}\n${indentedNotes}` : cleanNote;
+}
+
+function formatDueDateBadge(dueToken: string, isCompleted: boolean): DueBadgeInfo {
+  const lower = dueToken.toLowerCase();
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+  let target: Date | null = null;
+  if (lower === 'today') {
+    target = today;
+  } else if (lower === 'tomorrow') {
+    target = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+  } else {
+    const isoMatch = dueToken.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+    const dmyMatch = dueToken.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+    if (isoMatch) {
+      const y = parseInt(isoMatch[1], 10);
+      const m = parseInt(isoMatch[2], 10);
+      const d = parseInt(isoMatch[3], 10);
+      const cand = new Date(y, m - 1, d);
+      if (cand.getFullYear() === y && cand.getMonth() === m - 1 && cand.getDate() === d) {
+        target = cand;
+      }
+    } else if (dmyMatch) {
+      let p1 = parseInt(dmyMatch[1], 10);
+      let p2 = parseInt(dmyMatch[2], 10);
+      const y = parseInt(dmyMatch[3], 10);
+      if (p2 > 12 && p1 <= 12) {
+        [p1, p2] = [p2, p1]; // MM/DD/YYYY
+      }
+      const cand = new Date(y, p2 - 1, p1);
+      if (cand.getFullYear() === y && cand.getMonth() === p2 - 1 && cand.getDate() === p1) {
+        target = cand;
+      }
+    }
+  }
+
+  if (!target) {
+    return { label: `Due · ${dueToken}`, styleClass: 'todo-due-upcoming' };
+  }
+
+  const year = target.getFullYear();
+  const month = target.getMonth() + 1;
+  const day = target.getDate();
+  const diffDays = Math.round((target.getTime() - today.getTime()) / 86400000);
+
+  const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const shortDate =
+    year === today.getFullYear()
+      ? `${monthNames[month - 1]} ${day}`
+      : `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+
+  if (!isCompleted && diffDays < 0) {
+    return { label: `Overdue · ${shortDate}`, styleClass: 'todo-due-overdue' };
+  }
+  if (!isCompleted && diffDays === 0) {
+    return { label: 'Today', styleClass: 'todo-due-today' };
+  }
+  if (!isCompleted && diffDays === 1) {
+    return { label: 'Tomorrow', styleClass: 'todo-due-soon' };
+  }
+  if (!isCompleted && diffDays <= 7) {
+    return { label: `${diffDays}d · ${shortDate}`, styleClass: 'todo-due-soon' };
+  }
+  return { label: shortDate, styleClass: 'todo-due-upcoming' };
 }
 
 function getProjectIcon(projectName: string, customIconsJson?: string): string {
@@ -207,41 +538,101 @@ function getProjectIcon(projectName: string, customIconsJson?: string): string {
   return iconPool[index];
 }
 
-function parseTodoTasks(lines: string[], stripProjectTags: boolean = true): TodoTask[] {
+function parseTodoTasks(
+  blocks: TodoBlock[],
+  stripProjectTags: boolean = true,
+  stripBadges: boolean = true,
+): TodoTask[] {
   const tasks: TodoTask[] = [];
-  lines.forEach((line, index) => {
-    const trimmed = line.trim();
+  blocks.forEach((block) => {
+    const trimmed = block.rawText.trim();
     if (trimmed.length === 0) return;
     const isCompleted = trimmed.startsWith('x ');
-    const rawTaskText = isCompleted ? trimmed.slice(2).trim() : trimmed;
+    const rawTaskText = isCompleted ? trimmed.slice(2).trimStart() : trimmed;
+    const extracted = splitTaskNote(rawTaskText);
+    const sourceForMeta = extracted.outsideText;
+
+    // Extract priority (A)-(Z) only from trailing end (allowing trailing #tag/due:) or start of task.
+    // Ignore parenthesized letters in the middle of prose (e.g. "add (C) this" or "option (A) to (B)").
+    const trailingPriorityRegex =
+      /(?:^|\s)\(([A-Z])\)(?=(?:\s+(?:due:[^\s]+|[#+][A-Za-z0-9_\-]+))*\s*$)/;
+    const startPriorityRegex = /^\(([A-Z])\)(?=\s|$)/;
+
+    const trailingMatch = trailingPriorityRegex.exec(sourceForMeta);
+    const startMatch = !trailingMatch ? startPriorityRegex.exec(sourceForMeta) : null;
+    const activePriorityMatch = trailingMatch || startMatch;
+    const priority = activePriorityMatch ? activePriorityMatch[1] : null;
+
+    // Extract due:<value> token (e.g., due:2026-11-30, due:today, due:30/11/2026)
+    const dueMatch = sourceForMeta.match(/(?:^|\s)due:([^\s]+)(?=\s|$)/i);
+    const dueDate = dueMatch ? dueMatch[1] : null;
 
     // Extract true project tags matching both #Project and +Project
     // Avoid escaped /#Tag, \+Tag, etc. and avoid standalone # or + (e.g. 2 + 3, #1)
     const projects: string[] = [];
     const projectRegex = /(?:^|\s)(?<![\\/])[#+]([A-Za-z0-9_\-]+)/g;
     let match;
-    while ((match = projectRegex.exec(rawTaskText)) !== null) {
+    while ((match = projectRegex.exec(sourceForMeta)) !== null) {
       const proj = match[1];
       if (proj && !projects.includes(proj)) {
         projects.push(proj);
       }
     }
 
-    let displayText = rawTaskText;
+    let displaySource = sourceForMeta;
+    if (stripBadges) {
+      if (activePriorityMatch && activePriorityMatch.index !== undefined) {
+        const token = `(${activePriorityMatch[1]})`;
+        const idx = activePriorityMatch.index;
+        const tokenOffset = activePriorityMatch[0].indexOf(token);
+        const removeStart = idx + tokenOffset;
+        displaySource =
+          displaySource.slice(0, removeStart) + displaySource.slice(removeStart + token.length);
+      }
+      displaySource = displaySource.replace(/(^|\s)due:[^\s]+(?=\s|$)/i, '$1');
+    }
     if (stripProjectTags) {
       // Remove true project tags (#Project and +Project) from the display text
-      displayText = displayText.replace(/(^|\s)(?<![\\/])[#+]([A-Za-z0-9_\-]+)/g, '$1');
+      displaySource = displaySource.replace(/(^|\s)(?<![\\/])[#+]([A-Za-z0-9_\-]+)/g, '$1');
     }
-    // Unescape any /\# or \+ to literal # or +
-    displayText = displayText.replace(/(^|\s)[\\/]([#+])([A-Za-z0-9_\-]+)/g, '$1$2$3');
-    displayText = displayText.replace(/\s+/g, ' ').trim();
+    // Unescape any /\#, \+, \{, or \} to literal characters
+    displaySource = displaySource
+      .replace(/(^|\s)[\\/]([#+])([A-Za-z0-9_\-]+)/g, '$1$2$3')
+      .replace(/\\([{}])/g, '$1');
+
+    let mainText = displaySource
+      .split('\n')
+      .map((part) => part.replace(/[^\S\n]+/g, ' ').trim())
+      .filter((part) => part.length > 0)
+      .join(' ');
+    const notesText = extracted.usedBraces
+      ? extracted.noteText.replace(/\\([{}])/g, '$1')
+      : extracted.noteText;
+    const editableMain = sourceForMeta
+      .split('\n')
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0)
+      .join(' ');
+    if (mainText.length === 0 && notesText.length === 0) {
+      mainText = editableMain || rawTaskText;
+    }
+    const editableText =
+      notesText.length > 0
+        ? editableMain.length > 0
+          ? `${editableMain}\n${notesText}`
+          : notesText
+        : editableMain || rawTaskText;
 
     tasks.push({
-      originalIndex: index,
+      originalIndex: block.taskIndex,
       rawLine: trimmed,
+      editableText,
       isCompleted,
-      text: displayText.length > 0 ? displayText : rawTaskText,
+      text: mainText,
+      notes: notesText,
       projects,
+      priority,
+      dueDate,
     });
   });
   return tasks;
@@ -250,18 +641,54 @@ function parseTodoTasks(lines: string[], stripProjectTags: boolean = true): Todo
 const TodoWidget = GObject.registerClass(
   class TodoWidget extends St.BoxLayout {
     private _settings: any;
+    private _onTemporaryElevate?: (elevate: boolean) => void;
     private _intervalId: number | null = null;
     private _fileMonitor: Gio.FileMonitor | null = null;
     private _filePath: string = '';
+    private _suppressReloadUntil: number = 0;
+    private _destroyed: boolean = false;
 
-    // Drag state
+    // Drag widget state
     private _dragging = false;
     private _dragX = 0;
     private _dragY = 0;
 
-    // Project selection state
+    // Project selection & editing & task drag state
     private _selectedProject: string = '__all__';
     private _parsedTasks: TodoTask[] = [];
+    private _latestFileText: string | null = null;
+    private _pendingWrites: number = 0;
+    private _writeChain: Promise<void> = Promise.resolve();
+    private _activeToggleAnimations: number = 0;
+    private _pendingToggleIndices: Set<number> = new Set();
+    private _editingTaskIndex: number | null = null;
+    private _pendingRefresh = false;
+    private _recentlyAddedTask: string | null = null;
+    private _lastTaskClickTime = 0;
+    private _lastTaskClickIndex: number | null = null;
+    private _expandedNotes: Set<number> = new Set();
+
+    // Task drag-to-reorder state
+    private _taskDragState: {
+      fromOriginalIndex: number;
+      fromFilteredIndex: number;
+      rowActor: St.BoxLayout;
+      dragGhost: St.Label;
+      dropIndicator: St.Widget;
+      eventActor: Clutter.Actor;
+      grab: any;
+      targetSlot: number;
+      rows: { actor: St.BoxLayout; task: TodoTask }[];
+    } | null = null;
+
+    // Tooltip state
+    private _tooltipLabel: St.Label | null = null;
+    private _tooltipTimeoutId: number | null = null;
+
+    // Shortcut modal state
+    private _shortcutGrab: any = null;
+    private _stageCapturedId: number = 0;
+    private _isElevatedForShortcut = false;
 
     // UI elements
     private _headerBox!: St.BoxLayout;
@@ -284,7 +711,7 @@ const TodoWidget = GObject.registerClass(
     private _addBox!: St.BoxLayout;
     private _addEntry!: St.Entry;
 
-    constructor(settings: any) {
+    constructor(settings: any, onTemporaryElevate?: (elevate: boolean) => void) {
       super({
         style_class: 'todo-widget-container',
         orientation: Clutter.Orientation.VERTICAL,
@@ -293,6 +720,7 @@ const TodoWidget = GObject.registerClass(
       });
 
       this._settings = settings;
+      this._onTemporaryElevate = onTemporaryElevate;
 
       this._buildUI();
       this._connectSettings();
@@ -339,6 +767,7 @@ const TodoWidget = GObject.registerClass(
       addButton.connect('clicked', () => {
         this._toggleAddBox();
       });
+      this._scheduleTooltip(addButton, () => 'Add Task');
       this._headerBox.add_child(addButton);
 
       // Open file button
@@ -353,8 +782,12 @@ const TodoWidget = GObject.registerClass(
         child: this._openIcon,
       });
       openButton.connect('clicked', () => {
+        if (this._shortcutGrab) {
+          this._toggleAddBox(false);
+        }
         this._openTodoFile();
       });
+      this._scheduleTooltip(openButton, () => 'Open Todo File');
       this._headerBox.add_child(openButton);
 
       // Clear completed tasks button
@@ -369,8 +802,16 @@ const TodoWidget = GObject.registerClass(
         child: this._clearIcon,
       });
       clearButton.connect('clicked', () => {
-        this._clearCompletedTasks();
+        const wasEditing = this._editingTaskIndex !== null;
+        this._editingTaskIndex = null;
+        this._flushPendingToggles();
+        this._clearCompletedTasks().then((cleared) => {
+          if (!cleared && wasEditing) {
+            this._renderTasks();
+          }
+        });
       });
+      this._scheduleTooltip(clearButton, () => 'Clear Completed Tasks');
       this._headerBox.add_child(clearButton);
 
       // Lock position toggle button
@@ -389,6 +830,9 @@ const TodoWidget = GObject.registerClass(
         const nextState = !this._settings.get_boolean('lock-position');
         this._settings.set_boolean('lock-position', nextState);
       });
+      this._scheduleTooltip(lockButton, () =>
+        this._settings.get_boolean('lock-position') ? 'Unlock Widget Position' : 'Lock Widget Position',
+      );
       this._headerBox.add_child(lockButton);
 
       this.add_child(this._headerBox);
@@ -472,29 +916,35 @@ const TodoWidget = GObject.registerClass(
 
       this._addEntry = new St.Entry({
         style_class: 'todo-add-entry',
-        hint_text: 'Add a task...',
+        hint_text: 'Add a task… (Shift+Enter for note)',
         x_expand: true,
         reactive: true,
         can_focus: true,
       });
 
-      this._addEntry.clutter_text.connect('activate', () => {
-        const text = this._addEntry.get_text().trim();
-        if (text.length >= 1) {
-          this._addTask(text);
-          this._addEntry.set_text('');
-        } else {
-          this._toggleAddBox();
+      this._configureTaskEntry(
+        this._addEntry,
+        (rawText) => {
+          const serialized = serializeTaskText(rawText);
+          if (serialized.length >= 1) {
+            this._addTask(serialized);
+            this._addEntry.set_text('');
+            if (this._shortcutGrab) {
+              this._toggleAddBox(false);
+            }
+          } else {
+            this._toggleAddBox(false);
+          }
+        },
+        () => {
+          this._toggleAddBox(false);
+        },
+      );
+      this._addEntry.clutter_text.connect('key-focus-in', () => {
+        if (this._editingTaskIndex !== null) {
+          this._editingTaskIndex = null;
+          this._renderTasks();
         }
-      });
-
-      this._addEntry.clutter_text.connect('key-press-event', (actor: any, event: any) => {
-        const symbol = event.get_key_symbol();
-        if (symbol === Clutter.KEY_Escape) {
-          this._toggleAddBox();
-          return Clutter.EVENT_STOP;
-        }
-        return Clutter.EVENT_PROPAGATE;
       });
 
       this._addBox.add_child(this._addEntry);
@@ -524,6 +974,9 @@ const TodoWidget = GObject.registerClass(
         'padding-horizontal',
         'padding-vertical',
         'label-font-size',
+        'widget-max-width',
+        'wrap-tasks',
+        'show-badges',
       ];
       styleKeys.forEach((key) => {
         this._settings.connectObject(`changed::${key}`, () => {
@@ -572,15 +1025,18 @@ const TodoWidget = GObject.registerClass(
       // Reset inline styles
       this.set_style('');
 
-      // Custom padding & border-radius can be overlaid on presets
+      // Custom padding, border-radius & max-width can be overlaid on presets
       const borderRadius = this._settings.get_int('border-radius');
       const padH = this._settings.get_int('padding-horizontal');
       const padV = this._settings.get_int('padding-vertical');
+      const maxWidth = this._settings.get_int('widget-max-width') || 420;
+      const minWidth = Math.min(270, maxWidth);
 
       let inlineStyle = `
         border-radius: ${borderRadius}px;
         padding: ${padV}px ${padH}px;
-        min-width: 270px;
+        min-width: ${minWidth}px;
+        max-width: ${maxWidth}px;
       `;
 
       if (theme !== 'system') {
@@ -667,6 +1123,9 @@ const TodoWidget = GObject.registerClass(
         path = GLib.get_home_dir() + path.slice(1);
       }
       this._filePath = path;
+      this._latestFileText = null;
+      this._pendingToggleIndices.clear();
+      this._activeToggleAnimations = 0;
 
       // Reset file monitor
       if (this._fileMonitor) {
@@ -724,51 +1183,215 @@ const TodoWidget = GObject.registerClass(
           eventType === Gio.FileMonitorEvent.CHANGES_DONE_HINT ||
           eventType === Gio.FileMonitorEvent.CREATED
         ) {
+          if (this._pendingWrites > 0 || GLib.get_monotonic_time() < this._suppressReloadUntil) {
+            return;
+          }
           this._updateTodoList();
         }
       }, this);
     }
 
+    private _applyTodoText(text: string): void {
+      if (this._destroyed) return;
+      const blocks = splitTodoBlocks(text.split('\n'));
+      const projectsMode = this._settings.get_string('projects-mode') || 'icon';
+      const stripProjectTags = projectsMode !== 'off';
+      const stripBadges = this._settings.get_boolean('show-badges');
+      this._parsedTasks = parseTodoTasks(blocks, stripProjectTags, stripBadges);
+      this._renderProjects();
+      this._renderTasks();
+    }
+
     private async _updateTodoList(): Promise<void> {
+      if (this._destroyed || this._pendingWrites > 0) return;
+      if (
+        this._editingTaskIndex !== null ||
+        this._taskDragState !== null ||
+        this._activeToggleAnimations > 0
+      ) {
+        this._pendingRefresh = true;
+        return;
+      }
+      this._pendingRefresh = false;
+
+      const targetPath = this._filePath;
       try {
-        const file = Gio.File.new_for_path(this._filePath);
+        const file = Gio.File.new_for_path(targetPath);
         try {
           const [success, contents] = await loadFileContentsAsync(file);
+          if (this._destroyed || this._filePath !== targetPath || this._pendingWrites > 0) return;
+          if (
+            this._editingTaskIndex !== null ||
+            this._taskDragState !== null ||
+            this._activeToggleAnimations > 0
+          ) {
+            this._pendingRefresh = true;
+            return;
+          }
           if (success) {
             const decoder = new TextDecoder('utf-8');
             const text = decoder.decode(contents);
-            const lines = text.split('\n').filter((line) => line.trim().length > 0);
-            const projectsMode = this._settings.get_string('projects-mode') || 'icon';
-            const stripProjectTags = projectsMode !== 'off';
-            this._parsedTasks = parseTodoTasks(lines, stripProjectTags);
-            this._renderProjects();
-            this._renderTasks();
+            this._latestFileText = text;
+            this._applyTodoText(text);
           } else {
-            this._parsedTasks = [];
-            this._renderProjects();
-            this._renderTasks();
+            this._latestFileText = '';
+            this._applyTodoText('');
           }
         } catch (err: any) {
+          if (this._destroyed || this._filePath !== targetPath || this._pendingWrites > 0) return;
           if (err.code === Gio.IOErrorEnum.NOT_FOUND) {
-            this._parsedTasks = [];
-            this._renderProjects();
-            this._renderTasks();
+            this._latestFileText = null;
+            this._applyTodoText('');
           } else {
             logError('[TodoWidget] Error loading contents:', err);
-            this._parsedTasks = [];
-            this._renderProjects();
-            this._renderTasks();
+            this._applyTodoText('');
           }
         }
       } catch (err) {
         logError('[TodoWidget] Error updating todo list:', err);
-        this._parsedTasks = [];
-        this._renderProjects();
-        this._renderTasks();
+        this._applyTodoText('');
+      }
+    }
+
+    private _shouldAnimate(): boolean {
+      return Boolean(this._settings && this._settings.get_boolean('enable-animations'));
+    }
+
+    private _configureTaskEntry(
+      entry: St.Entry,
+      onSubmit: (text: string) => void,
+      onCancel: () => void,
+    ): void {
+      const clutterText = entry.clutter_text;
+      clutterText.single_line_mode = false;
+      clutterText.activatable = false;
+      clutterText.line_wrap = true;
+      clutterText.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+
+      entry.connect('key-focus-in', () => {
+        if (clutterText.get_stage() && global.stage.get_key_focus() !== clutterText) {
+          clutterText.grab_key_focus();
+        }
+      });
+
+      entry.connect('button-press-event', () => {
+        if (clutterText.get_stage()) {
+          clutterText.grab_key_focus();
+        }
+        return Clutter.EVENT_PROPAGATE;
+      });
+
+      clutterText.connect('key-press-event', (_actor: any, event: any) => {
+        const symbol = event.get_key_symbol();
+        if (symbol === Clutter.KEY_Escape) {
+          onCancel();
+          return Clutter.EVENT_STOP;
+        }
+
+        if (symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter) {
+          const state = event.get_state();
+          const hasShift = (state & Clutter.ModifierType.SHIFT_MASK) !== 0;
+          if (hasShift) {
+            if (clutterText.get_selection_bound() !== clutterText.get_cursor_position()) {
+              clutterText.delete_selection();
+            }
+            const pos = clutterText.get_cursor_position();
+            clutterText.insert_text('\n', pos);
+            return Clutter.EVENT_STOP;
+          }
+
+          onSubmit(entry.get_text());
+          return Clutter.EVENT_STOP;
+        }
+
+        return Clutter.EVENT_PROPAGATE;
+      });
+    }
+
+    private _scheduleTooltip(actor: St.Widget, getText: () => string): void {
+      let destroyed = false;
+      actor.connect('destroy', () => {
+        destroyed = true;
+      });
+      actor.connect('notify::hover', () => {
+        if (destroyed || this._destroyed) return;
+        if (actor.hover) {
+          if (this._tooltipTimeoutId !== null) {
+            GLib.source_remove(this._tooltipTimeoutId);
+            this._tooltipTimeoutId = null;
+          }
+          this._tooltipTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 240, () => {
+            this._tooltipTimeoutId = null;
+            if (!destroyed && !this._destroyed && this.get_stage() && actor.hover && actor.get_stage()) {
+              this._showTooltip(actor, getText());
+            }
+            return GLib.SOURCE_REMOVE;
+          });
+        } else {
+          this._hideTooltip();
+        }
+      });
+    }
+
+    private _showTooltip(actor: St.Widget, text: string): void {
+      if (!text || this._destroyed || !this.get_stage() || !actor.get_stage()) return;
+      if (!this._tooltipLabel) {
+        this._tooltipLabel = new St.Label({
+          style_class: 'todo-tooltip',
+          reactive: false,
+        });
+        Main.layoutManager.uiGroup.add_child(this._tooltipLabel);
+      }
+      if (!this._tooltipLabel.get_stage()) return;
+
+      this._tooltipLabel.remove_all_transitions();
+      this._tooltipLabel.set_text(text);
+      this._tooltipLabel.show();
+
+      const [, labelW] = this._tooltipLabel.get_preferred_width(-1);
+      const [, labelH] = this._tooltipLabel.get_preferred_height(labelW);
+      const [ax, ay] = actor.get_transformed_position();
+      const [aw, ah] = actor.get_transformed_size();
+
+      const monitor = Main.layoutManager.findMonitorForActor(this) || Main.layoutManager.primaryMonitor;
+      let x = Math.round(ax + (aw - labelW) / 2);
+      let y = Math.round(ay - labelH - 6);
+
+      if (monitor) {
+        if (y < monitor.y + 4) {
+          y = Math.round(ay + ah + 6);
+        }
+        const minX = monitor.x + 6;
+        const maxX = Math.max(minX, monitor.x + monitor.width - labelW - 6);
+        x = Math.min(Math.max(x, minX), maxX);
+      }
+
+      this._tooltipLabel.set_position(x, y);
+      if (this._shouldAnimate()) {
+        this._tooltipLabel.opacity = 0;
+        this._tooltipLabel.ease({
+          opacity: 255,
+          duration: 140,
+          mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+        });
+      } else {
+        this._tooltipLabel.opacity = 255;
+      }
+    }
+
+    private _hideTooltip(): void {
+      if (this._tooltipTimeoutId !== null) {
+        GLib.source_remove(this._tooltipTimeoutId);
+        this._tooltipTimeoutId = null;
+      }
+      if (this._tooltipLabel) {
+        this._tooltipLabel.remove_all_transitions();
+        this._tooltipLabel.hide();
       }
     }
 
     private _renderProjects(): void {
+      this._hideTooltip();
       this._projectsBox.destroy_all_children();
 
       const projectsMode = this._settings.get_string('projects-mode') || 'icon';
@@ -907,22 +1530,48 @@ const TodoWidget = GObject.registerClass(
         }
 
         btn.connect('clicked', () => {
+          this._flushPendingToggles();
+          this._editingTaskIndex = null;
           this._selectedProject = item.id;
           this._renderProjects();
           this._renderTasks();
         });
+        this._scheduleTooltip(btn, () => `${item.name} (${item.count})`);
 
         this._projectsBox.add_child(btn);
       });
     }
 
+    private _beginEditTask(originalIndex: number): void {
+      this._flushPendingToggles();
+      if (this._addBox.visible && this._addEntry.get_text().trim().length === 0) {
+        this._toggleAddBox(false);
+      }
+      this._editingTaskIndex = originalIndex;
+      this._renderTasks();
+    }
+
+    private _cancelEditTask(): void {
+      this._editingTaskIndex = null;
+      if (this._pendingRefresh) {
+        this._updateTodoList();
+      } else {
+        this._renderTasks();
+      }
+    }
+
     private _renderTasks(): void {
+      if (this._destroyed) return;
+      this._hideTooltip();
       this._tasksBox.destroy_all_children();
 
       const theme = this._settings.get_string('theme');
       const fontSize = this._settings.get_int('label-font-size');
       const textColor = this._settings.get_string('text-color');
       const showCompleted = this._settings.get_boolean('show-completed');
+      const completedBehavior = this._settings.get_string('completed-behavior');
+      const wrapTasks = this._settings.get_boolean('wrap-tasks');
+      const showBadges = this._settings.get_boolean('show-badges');
 
       const isCustomOrPreset = theme !== 'system';
       const colorStyle = (isCustomOrPreset && textColor) ? `color: ${textColor};` : '';
@@ -939,20 +1588,49 @@ const TodoWidget = GObject.registerClass(
         filteredTasks = filteredTasks.filter((t) => !t.isCompleted);
       }
 
+      const renderedRows: { actor: St.BoxLayout; task: TodoTask }[] = [];
       let taskCount = 0;
 
-      filteredTasks.forEach((task) => {
+      filteredTasks.forEach((task, filteredIndex) => {
         const row = new St.BoxLayout({
           style_class: 'todo-task-row',
           orientation: Clutter.Orientation.HORIZONTAL,
           x_expand: true,
+          reactive: true,
         });
 
+        const isEditingThis = this._editingTaskIndex === task.originalIndex;
+
+        // Drag handle for reordering
+        const dragHandle = new St.Bin({
+          style_class: 'todo-drag-handle',
+          reactive: true,
+          can_focus: false,
+          y_align: Clutter.ActorAlign.START,
+          child: new St.Icon({
+            icon_name: 'list-drag-handle-symbolic',
+            icon_size: 12,
+            style: colorStyle,
+          }),
+        });
+        dragHandle.connect('button-press-event', (_actor: any, event: any) => {
+          if (event.get_button() !== 1 || isEditingThis || this._activeToggleAnimations > 0) {
+            return Clutter.EVENT_PROPAGATE;
+          }
+          const [cx, cy] = event.get_coords();
+          this._startTaskDrag(task, filteredIndex, row, renderedRows, cx, cy);
+          return Clutter.EVENT_STOP;
+        });
+        this._scheduleTooltip(dragHandle, () => 'Drag to reorder');
+        row.add_child(dragHandle);
+
         // Checkbox button
+        let toggling = false;
         const checkbox = new St.Button({
           style_class: 'todo-checkbox',
           reactive: true,
           can_focus: true,
+          y_align: Clutter.ActorAlign.START,
           child: new St.Icon({
             icon_name: task.isCompleted ? 'checkbox-checked-symbolic' : 'checkbox-symbolic',
             icon_size: fontSize + 2,
@@ -961,26 +1639,296 @@ const TodoWidget = GObject.registerClass(
         });
 
         checkbox.connect('clicked', () => {
-          this._toggleTaskCompleted(task.originalIndex);
+          if (toggling) return;
+          toggling = true;
+          this._editingTaskIndex = null;
+          if (this._shouldAnimate()) {
+            let rowAlive = true;
+            row.connect('destroy', () => {
+              rowAlive = false;
+            });
+            this._activeToggleAnimations++;
+            this._pendingToggleIndices.add(task.originalIndex);
+            if (completedBehavior === 'delete') {
+              (row as any).ease({
+                opacity: 0,
+                translation_x: 18,
+                duration: 140,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                onComplete: () => {
+                  if (!rowAlive || this._destroyed) return;
+                  this._activeToggleAnimations = Math.max(0, this._activeToggleAnimations - 1);
+                  if (this._activeToggleAnimations === 0) {
+                    this._flushPendingToggles();
+                  } else {
+                    row.hide();
+                  }
+                },
+              });
+            } else {
+              row.ease({
+                opacity: task.isCompleted ? 255 : 130,
+                duration: 140,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                onComplete: () => {
+                  if (!rowAlive || this._destroyed) return;
+                  this._activeToggleAnimations = Math.max(0, this._activeToggleAnimations - 1);
+                  if (this._activeToggleAnimations === 0) {
+                    this._flushPendingToggles();
+                  }
+                },
+              });
+            }
+          } else {
+            this._toggleTasksCompleted([task.originalIndex]);
+          }
         });
-
         row.add_child(checkbox);
 
-        // Label
-        const label = new St.Label({
-          text: task.text,
-          style_class: task.isCompleted ? 'todo-task-text-completed' : 'todo-task-text',
-          style: colorStyle
-            ? `font-size: ${fontSize}px; ${colorStyle}`
-            : `font-size: ${fontSize}px;`,
-          y_align: Clutter.ActorAlign.CENTER,
-          x_expand: true,
-        });
+        if (isEditingThis) {
+          const editEntry = new St.Entry({
+            style_class: 'todo-edit-entry',
+            x_expand: true,
+            reactive: true,
+            can_focus: true,
+          });
+          let editEntryAlive = true;
+          let editBlurTimeoutId: number | null = null;
+          const clearEditBlurTimer = () => {
+            if (editBlurTimeoutId !== null) {
+              GLib.source_remove(editBlurTimeoutId);
+              editBlurTimeoutId = null;
+            }
+          };
+          editEntry.connect('destroy', () => {
+            editEntryAlive = false;
+            clearEditBlurTimer();
+          });
+          editEntry.clutter_text.connect('key-focus-out', () => {
+            clearEditBlurTimer();
+            editBlurTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 160, () => {
+              editBlurTimeoutId = null;
+              if (!editEntryAlive || this._editingTaskIndex !== task.originalIndex) {
+                return GLib.SOURCE_REMOVE;
+              }
+              const focusActor = global.stage.get_key_focus();
+              const stillFocused =
+                focusActor === editEntry || focusActor === editEntry.clutter_text;
+              if (!stillFocused) {
+                this._cancelEditTask();
+              }
+              return GLib.SOURCE_REMOVE;
+            });
+          });
+          this._configureTaskEntry(
+            editEntry,
+            (rawText) => {
+              clearEditBlurTimer();
+              const serialized = serializeTaskText(rawText);
+              this._editingTaskIndex = null;
+              if (serialized.length >= 1) {
+                this._editTask(task.originalIndex, serialized);
+              } else {
+                this._renderTasks();
+              }
+            },
+            () => {
+              clearEditBlurTimer();
+              this._cancelEditTask();
+            },
+          );
+          editEntry.set_text(task.editableText);
+          row.add_child(editEntry);
 
-        row.add_child(label);
+          GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            if (editEntryAlive && editEntry.get_stage()) {
+              editEntry.clutter_text.grab_key_focus();
+            }
+            return GLib.SOURCE_REMOVE;
+          });
+        } else {
+          const contentBox = new St.BoxLayout({
+            style_class: 'todo-task-content',
+            orientation: Clutter.Orientation.VERTICAL,
+            x_expand: true,
+            reactive: true,
+          });
+          contentBox.connect('button-press-event', (_actor: any, event: any) => {
+            if (event.get_button() !== 1) {
+              return Clutter.EVENT_PROPAGATE;
+            }
+            const now = GLib.get_monotonic_time();
+            const isDoubleClick =
+              this._lastTaskClickIndex === task.originalIndex &&
+              now - this._lastTaskClickTime <= 450000;
+            this._lastTaskClickTime = now;
+            this._lastTaskClickIndex = task.originalIndex;
+
+            if (isDoubleClick) {
+              this._lastTaskClickTime = 0;
+              this._lastTaskClickIndex = null;
+              this._beginEditTask(task.originalIndex);
+              return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_PROPAGATE;
+          });
+
+          const mainLine = new St.BoxLayout({
+            style_class: 'todo-task-main-line',
+            orientation: Clutter.Orientation.HORIZONTAL,
+            x_expand: true,
+          });
+
+          if (showBadges && task.priority) {
+            const pLower = task.priority.toLowerCase();
+            const priorityClass =
+              pLower === 'a' || pLower === 'b' || pLower === 'c'
+                ? `todo-priority-${pLower}`
+                : 'todo-priority-other';
+            const priorityBadge = new St.Label({
+              text: task.priority,
+              style_class: `todo-badge ${priorityClass}`,
+              y_align: Clutter.ActorAlign.START,
+            });
+            mainLine.add_child(priorityBadge);
+          }
+
+          const label = new St.Label({
+            text: task.text,
+            style_class: task.isCompleted ? 'todo-task-text-completed' : 'todo-task-text',
+            style: colorStyle
+              ? `font-size: ${fontSize}px; ${colorStyle}`
+              : `font-size: ${fontSize}px;`,
+            y_align: Clutter.ActorAlign.CENTER,
+            x_expand: true,
+          });
+          if (wrapTasks) {
+            label.clutter_text.line_wrap = true;
+            label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+            label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+          } else {
+            label.clutter_text.line_wrap = false;
+            label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+          }
+          mainLine.add_child(label);
+
+          if (showBadges && task.dueDate) {
+            const dueInfo = formatDueDateBadge(task.dueDate, task.isCompleted);
+            const dueBadge = new St.Label({
+              text: dueInfo.label,
+              style_class: `todo-badge ${dueInfo.styleClass}`,
+              y_align: Clutter.ActorAlign.START,
+            });
+            mainLine.add_child(dueBadge);
+          }
+
+          contentBox.add_child(mainLine);
+
+          if (task.notes.length > 0) {
+            const noteSize = Math.max(10, fontSize - 2);
+            const noteLines = task.notes.split('\n');
+            const isLongNote = noteLines.length > 2 || task.notes.length > 110;
+            const isExpanded = !isLongNote || this._expandedNotes.has(task.originalIndex);
+
+            if (isLongNote) {
+              const firstNonEmpty = (noteLines.find((l) => l.trim().length > 0) || '').trim();
+              const shortPreview =
+                firstNonEmpty.length > 36 ? `${firstNonEmpty.slice(0, 36)}…` : firstNonEmpty;
+              const summaryMeta =
+                noteLines.length > 1
+                  ? `${noteLines.length} lines`
+                  : `${task.notes.length} chars`;
+              const toggleText = isExpanded
+                ? `▼ Hide note (${summaryMeta})`
+                : `▶ Note (${summaryMeta})${shortPreview ? `: ${shortPreview}` : ''}`;
+
+              const noteToggleBtn = new St.Button({
+                label: toggleText,
+                style_class: 'todo-note-toggle',
+                x_align: Clutter.ActorAlign.START,
+              });
+              noteToggleBtn.set_style(
+                colorStyle
+                  ? `font-size: ${Math.max(10, noteSize - 1)}px; ${colorStyle}`
+                  : `font-size: ${Math.max(10, noteSize - 1)}px;`,
+              );
+              noteToggleBtn.connect('clicked', () => {
+                if (this._expandedNotes.has(task.originalIndex)) {
+                  this._expandedNotes.delete(task.originalIndex);
+                } else {
+                  this._expandedNotes.add(task.originalIndex);
+                }
+                this._renderTasks();
+              });
+              contentBox.add_child(noteToggleBtn);
+            }
+
+            if (isExpanded) {
+              const noteBox = new St.BoxLayout({
+                style_class: 'todo-task-note-box',
+                orientation: Clutter.Orientation.VERTICAL,
+                x_expand: true,
+              });
+              const noteLabel = new St.Label({
+                text: task.notes,
+                style_class: task.isCompleted ? 'todo-task-note-completed' : 'todo-task-note',
+                style: colorStyle
+                  ? `font-size: ${noteSize}px; ${colorStyle}`
+                  : `font-size: ${noteSize}px;`,
+                x_expand: true,
+              });
+              if (wrapTasks) {
+                noteLabel.clutter_text.line_wrap = true;
+                noteLabel.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+                noteLabel.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+              } else {
+                noteLabel.clutter_text.line_wrap = false;
+                noteLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+              }
+              noteBox.add_child(noteLabel);
+              contentBox.add_child(noteBox);
+            }
+          }
+
+          row.add_child(contentBox);
+
+          // Inline edit button
+          const editBtn = new St.Button({
+            style_class: 'todo-edit-button',
+            reactive: true,
+            can_focus: true,
+            y_align: Clutter.ActorAlign.START,
+            child: new St.Icon({
+              icon_name: 'document-edit-symbolic',
+              icon_size: 13,
+              style: colorStyle,
+            }),
+          });
+          editBtn.connect('clicked', () => {
+            this._beginEditTask(task.originalIndex);
+          });
+          this._scheduleTooltip(editBtn, () => 'Edit Task (or double-click)');
+          row.add_child(editBtn);
+        }
+
+        if (
+          this._recentlyAddedTask &&
+          task.rawLine.includes(this._recentlyAddedTask) &&
+          this._shouldAnimate()
+        ) {
+          row.opacity = 0;
+          row.ease({
+            opacity: 255,
+            duration: 200,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+          });
+        }
+
+        renderedRows.push({ actor: row, task });
         this._tasksBox.add_child(row);
         taskCount++;
       });
+      this._recentlyAddedTask = null;
 
       if (taskCount === 0) {
         const emptyText =
@@ -1000,11 +1948,266 @@ const TodoWidget = GObject.registerClass(
       }
     }
 
-    private _toggleAddBox(): void {
-      const isVisible = this._addBox.visible;
-      this._addBox.visible = !isVisible;
-      if (this._addBox.visible) {
-        this._addEntry.grab_key_focus();
+    private _startTaskDrag(
+      task: TodoTask,
+      fromFilteredIndex: number,
+      rowActor: St.BoxLayout,
+      rows: { actor: St.BoxLayout; task: TodoTask }[],
+      startX: number,
+      startY: number,
+    ): void {
+      this._endTaskDrag(false);
+      this._hideTooltip();
+      this._editingTaskIndex = null;
+
+      rowActor.add_style_class_name('dragging');
+      const dropIndicator = new St.Widget({
+        style_class: 'todo-drop-indicator',
+        x_expand: true,
+        visible: false,
+      });
+
+      const ghostText = task.text.length > 42 ? `${task.text.slice(0, 41)}…` : task.text;
+      const dragGhost = new St.Label({
+        text: ghostText,
+        style_class: 'todo-drag-ghost',
+        reactive: false,
+      });
+      Main.layoutManager.uiGroup.add_child(dragGhost);
+      dragGhost.set_position(Math.round(startX + 14), Math.round(startY - 12));
+
+      const eventActor = new Clutter.Actor({ width: 0, height: 0, reactive: true });
+      Main.layoutManager.uiGroup.add_child(eventActor);
+      const grab = Main.pushModal(eventActor);
+      if (!grab) {
+        eventActor.destroy();
+        dragGhost.destroy();
+        rowActor.remove_style_class_name('dragging');
+        return;
+      }
+
+      this._taskDragState = {
+        fromOriginalIndex: task.originalIndex,
+        fromFilteredIndex,
+        rowActor,
+        dragGhost,
+        dropIndicator,
+        eventActor,
+        grab,
+        targetSlot: fromFilteredIndex,
+        rows,
+      };
+
+      this._updateTaskDragIndicator(fromFilteredIndex);
+
+      eventActor.connect('event', (_actor: any, event: any) => {
+        const type = event.type();
+        if (type === Clutter.EventType.MOTION) {
+          const [cursorX, cursorY] = event.get_coords();
+          dragGhost.set_position(Math.round(cursorX + 14), Math.round(cursorY - 12));
+          const newSlot = this._computeDropSlot(cursorY);
+          if (this._taskDragState && newSlot !== this._taskDragState.targetSlot) {
+            this._taskDragState.targetSlot = newSlot;
+            this._updateTaskDragIndicator(newSlot);
+          }
+          return Clutter.EVENT_STOP;
+        }
+        if (type === Clutter.EventType.BUTTON_RELEASE) {
+          this._endTaskDrag(true);
+          return Clutter.EVENT_STOP;
+        }
+        if (type === Clutter.EventType.KEY_PRESS && event.get_key_symbol() === Clutter.KEY_Escape) {
+          this._endTaskDrag(false);
+          return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+      });
+    }
+
+    private _computeDropSlot(cursorY: number): number {
+      if (!this._taskDragState) return 0;
+      const { rows } = this._taskDragState;
+      for (let i = 0; i < rows.length; i++) {
+        const [, ry] = rows[i].actor.get_transformed_position();
+        const [, rh] = rows[i].actor.get_transformed_size();
+        if (cursorY < ry + rh / 2) {
+          return i;
+        }
+      }
+      return rows.length;
+    }
+
+    private _updateTaskDragIndicator(slot: number): void {
+      if (!this._taskDragState) return;
+      const { dropIndicator, rows, fromFilteredIndex } = this._taskDragState;
+      if (dropIndicator.get_parent() === this._tasksBox) {
+        this._tasksBox.remove_child(dropIndicator);
+      }
+
+      // Skip showing an indicator immediately above or below the dragged row itself
+      if (slot === fromFilteredIndex || slot === fromFilteredIndex + 1) {
+        dropIndicator.hide();
+        return;
+      }
+
+      dropIndicator.show();
+      if (slot < rows.length) {
+        this._tasksBox.insert_child_below(dropIndicator, rows[slot].actor);
+      } else {
+        this._tasksBox.add_child(dropIndicator);
+      }
+    }
+
+    private _endTaskDrag(commit: boolean): void {
+      const state = this._taskDragState;
+      if (!state) return;
+      this._taskDragState = null;
+
+      if (state.grab) {
+        Main.popModal(state.grab);
+      }
+      state.eventActor.destroy();
+      state.dragGhost.destroy();
+
+      const { fromOriginalIndex, fromFilteredIndex, targetSlot, rows, rowActor, dropIndicator } =
+        state;
+      const moved =
+        commit && targetSlot !== fromFilteredIndex && targetSlot !== fromFilteredIndex + 1;
+
+      if (moved) {
+        if (rowActor.get_parent() === this._tasksBox) {
+          this._tasksBox.remove_child(rowActor);
+        }
+        if (targetSlot < rows.length) {
+          this._tasksBox.insert_child_below(rowActor, rows[targetSlot].actor);
+        } else {
+          this._tasksBox.add_child(rowActor);
+        }
+      }
+
+      if (dropIndicator.get_parent()) {
+        dropIndicator.get_parent()!.remove_child(dropIndicator);
+      }
+      dropIndicator.destroy();
+      rowActor.remove_style_class_name('dragging');
+
+      if (moved) {
+        if (targetSlot < rows.length) {
+          this._reorderTask(fromOriginalIndex, rows[targetSlot].task.originalIndex, false);
+        } else if (rows.length > 0) {
+          this._reorderTask(fromOriginalIndex, rows[rows.length - 1].task.originalIndex, true);
+        }
+        return;
+      }
+
+      if (this._pendingRefresh) {
+        this._updateTodoList();
+      }
+    }
+
+    private _toggleAddBox(forceState?: boolean): void {
+      const wantOpen = forceState !== undefined ? forceState : !this._addBox.visible;
+      if (wantOpen) {
+        this._flushPendingToggles();
+      }
+      if (wantOpen && this._editingTaskIndex !== null) {
+        this._editingTaskIndex = null;
+        this._renderTasks();
+      }
+      if (wantOpen === this._addBox.visible) {
+        if (wantOpen) {
+          this._addEntry.clutter_text.grab_key_focus();
+        }
+        return;
+      }
+
+      this._addBox.remove_all_transitions();
+      if (wantOpen) {
+        this._addBox.visible = true;
+        if (this._shouldAnimate()) {
+          this._addBox.opacity = 0;
+          this._addBox.translation_y = -6;
+          (this._addBox as any).ease({
+            opacity: 255,
+            translation_y: 0,
+            duration: 180,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+          });
+        } else {
+          this._addBox.opacity = 255;
+          this._addBox.translation_y = 0;
+        }
+        this._addEntry.clutter_text.grab_key_focus();
+      } else {
+        this._releaseShortcutSession();
+        if (this._shouldAnimate()) {
+          (this._addBox as any).ease({
+            opacity: 0,
+            translation_y: -6,
+            duration: 140,
+            mode: Clutter.AnimationMode.EASE_IN_QUAD,
+            onComplete: () => {
+              this._addBox.visible = false;
+              this._addBox.opacity = 255;
+              this._addBox.translation_y = 0;
+            },
+          });
+        } else {
+          this._addBox.visible = false;
+        }
+      }
+    }
+
+    openAddBoxFromShortcut(): void {
+      if (this._addBox.visible && this._shortcutGrab) {
+        this._toggleAddBox(false);
+        return;
+      }
+
+      if (!this._settings.get_boolean('always-on-top') && !this._isElevatedForShortcut) {
+        this._isElevatedForShortcut = true;
+        this._onTemporaryElevate?.(true);
+      }
+
+      this._acquireShortcutGrab();
+      this._toggleAddBox(true);
+      this._addEntry.clutter_text.grab_key_focus();
+    }
+
+    private _acquireShortcutGrab(): void {
+      if (this._shortcutGrab) return;
+      const grab = Main.pushModal(this);
+      if (!grab) return;
+      this._shortcutGrab = grab;
+
+      this._stageCapturedId = global.stage.connect('captured-event', (_stage: any, event: any) => {
+        if (event.type() !== Clutter.EventType.BUTTON_PRESS) {
+          return Clutter.EVENT_PROPAGATE;
+        }
+        const [ex, ey] = event.get_coords();
+        const [wx, wy] = this.get_transformed_position();
+        const [ww, wh] = this.get_transformed_size();
+        const inside = ex >= wx && ex <= wx + ww && ey >= wy && ey <= wy + wh;
+        if (!inside) {
+          this._toggleAddBox(false);
+          return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+      });
+    }
+
+    private _releaseShortcutSession(): void {
+      if (this._stageCapturedId) {
+        global.stage.disconnect(this._stageCapturedId);
+        this._stageCapturedId = 0;
+      }
+      if (this._shortcutGrab) {
+        Main.popModal(this._shortcutGrab);
+        this._shortcutGrab = null;
+      }
+      if (this._isElevatedForShortcut) {
+        this._isElevatedForShortcut = false;
+        this._onTemporaryElevate?.(false);
       }
     }
 
@@ -1017,127 +2220,325 @@ const TodoWidget = GObject.registerClass(
       }
     }
 
+    private _remapExpandedAfterDelete(deletedIndex: number): void {
+      const updated = new Set<number>();
+      for (const idx of this._expandedNotes) {
+        if (idx < deletedIndex) updated.add(idx);
+        else if (idx > deletedIndex) updated.add(idx - 1);
+      }
+      this._expandedNotes = updated;
+    }
+
+    private _remapExpandedAfterReorder(fromIdx: number, insertIdx: number): void {
+      const updated = new Set<number>();
+      for (const idx of this._expandedNotes) {
+        if (idx === fromIdx) {
+          updated.add(insertIdx);
+        } else if (fromIdx < insertIdx) {
+          if (idx > fromIdx && idx <= insertIdx) updated.add(idx - 1);
+          else updated.add(idx);
+        } else {
+          if (idx >= insertIdx && idx < fromIdx) updated.add(idx + 1);
+          else updated.add(idx);
+        }
+      }
+      this._expandedNotes = updated;
+    }
+
+    private _enqueueWrite(content: string): void {
+      const targetPath = this._filePath;
+      this._pendingWrites++;
+      this._suppressReloadUntil = GLib.get_monotonic_time() + 1000000;
+      this._writeChain = this._writeChain.then(async () => {
+        try {
+          if (this._filePath !== targetPath) return;
+          this._suppressReloadUntil = GLib.get_monotonic_time() + 1000000;
+          await this._writeTodoFile(targetPath, content);
+        } catch (err) {
+          logError('[TodoWidget] Error writing todo file:', err);
+          if (!this._destroyed && this._filePath === targetPath && this._pendingWrites <= 1) {
+            this._latestFileText = null;
+            this._updateTodoList();
+          }
+        } finally {
+          this._suppressReloadUntil = GLib.get_monotonic_time() + 1000000;
+          this._pendingWrites = Math.max(0, this._pendingWrites - 1);
+        }
+      });
+    }
+
+    private _applyMutationLines(
+      contents: string,
+      mutator: (lines: string[]) => string[] | null,
+      skipRender: boolean = false,
+    ): boolean {
+      const lines = contents === '' ? [] : contents.split('\n');
+      const nextLines = mutator(lines);
+      if (!nextLines) return false;
+
+      let newContents = nextLines.join('\n');
+      if (newContents.length > 0 && !newContents.endsWith('\n')) {
+        newContents += '\n';
+      }
+      this._latestFileText = newContents;
+      if (!skipRender) {
+        this._applyTodoText(newContents);
+      }
+      this._enqueueWrite(newContents);
+      return true;
+    }
+
+    private async _mutateTodoLines(
+      allowCreate: boolean,
+      mutator: (lines: string[]) => string[] | null,
+      skipRender: boolean = false,
+    ): Promise<boolean> {
+      if (this._latestFileText !== null) {
+        return this._applyMutationLines(this._latestFileText, mutator, skipRender);
+      }
+
+      const file = Gio.File.new_for_path(this._filePath);
+      let contents = '';
+      try {
+        const [success, rawContents] = await loadFileContentsAsync(file);
+        if (success) {
+          const decoder = new TextDecoder('utf-8');
+          contents = decoder.decode(rawContents);
+        } else if (!allowCreate) {
+          return false;
+        }
+      } catch (err: any) {
+        if (err.code !== Gio.IOErrorEnum.NOT_FOUND) {
+          logError('[TodoWidget] Error reading file for update:', err);
+          return false;
+        }
+        if (!allowCreate) return false;
+      }
+
+      this._latestFileText = contents;
+      return this._applyMutationLines(contents, mutator, skipRender);
+    }
+
+    private _flushPendingToggles(skipRender: boolean = false): void {
+      this._activeToggleAnimations = 0;
+      if (this._pendingToggleIndices.size === 0) return;
+      const indices = Array.from(this._pendingToggleIndices);
+      this._pendingToggleIndices.clear();
+      this._toggleTasksCompleted(indices, skipRender);
+    }
+
     private async _addTask(text: string): Promise<void> {
       try {
-        const file = Gio.File.new_for_path(this._filePath);
-        let contents = '';
-        try {
-          const [success, rawContents] = await loadFileContentsAsync(file);
-          if (success) {
-            const decoder = new TextDecoder('utf-8');
-            contents = decoder.decode(rawContents);
-          }
-        } catch (err: any) {
-          if (err.code !== Gio.IOErrorEnum.NOT_FOUND) {
-            logError('[TodoWidget] Failed to load contents for add:', err);
+        this._flushPendingToggles();
+        let taskToAdd = text.trim();
+        if (this._selectedProject !== '__all__' && this._selectedProject !== '__inbox__') {
+          const extracted = splitTaskNote(taskToAdd);
+          if (!extracted.outsideText.match(/(?:^|\s)(?<![\\/])[#+]\S+/)) {
+            if (extracted.usedBraces) {
+              let openIdx = -1;
+              for (let i = 0; i < taskToAdd.length; i++) {
+                if (taskToAdd[i] === '\\' && i + 1 < taskToAdd.length) {
+                  i++;
+                  continue;
+                }
+                if (taskToAdd[i] === '{') {
+                  openIdx = i;
+                  break;
+                }
+              }
+              if (openIdx > 0) {
+                const before = taskToAdd.slice(0, openIdx).trimEnd();
+                const rest = taskToAdd.slice(openIdx);
+                taskToAdd = `${before} #${this._selectedProject} ${rest}`;
+              } else {
+                taskToAdd = `${taskToAdd} #${this._selectedProject}`;
+              }
+            } else {
+              const taskLines = taskToAdd.split('\n');
+              taskLines[0] = `${taskLines[0].trimEnd()} #${this._selectedProject}`;
+              taskToAdd = taskLines.join('\n');
+            }
           }
         }
+        this._recentlyAddedTask = taskToAdd;
 
-        // Auto-tag with project if a specific project is selected and user didn't specify a project
-        let taskToAdd = text;
-        if (
-          this._selectedProject !== '__all__' &&
-          this._selectedProject !== '__inbox__' &&
-          !taskToAdd.match(/(?:^|\s)[#+]\S+/)
-        ) {
-          taskToAdd += ` #${this._selectedProject}`;
-        }
-
-        const separator = contents.endsWith('\n') || contents === '' ? '' : '\n';
-        const newContents = contents + separator + taskToAdd + '\n';
-
-        await this._writeTodoFile(this._filePath, newContents);
+        await this._mutateTodoLines(true, (lines) => {
+          const cleanLines = [...lines];
+          while (cleanLines.length > 0 && cleanLines[cleanLines.length - 1].trim() === '') {
+            cleanLines.pop();
+          }
+          cleanLines.push(...taskToAdd.split('\n'));
+          return cleanLines;
+        });
       } catch (err) {
         logError('[TodoWidget] Error adding task:', err);
       }
     }
 
-    private async _toggleTaskCompleted(index: number): Promise<void> {
+    private async _toggleTasksCompleted(
+      indices: number[],
+      skipRender: boolean = false,
+    ): Promise<void> {
       try {
-        const file = Gio.File.new_for_path(this._filePath);
-        let contents = '';
-        try {
-          const [success, rawContents] = await loadFileContentsAsync(file);
-          if (!success) return;
-          const decoder = new TextDecoder('utf-8');
-          contents = decoder.decode(rawContents);
-        } catch (err: any) {
-          if (err.code !== Gio.IOErrorEnum.NOT_FOUND) {
-            logError('[TodoWidget] Error reading file for toggle completed:', err);
-          }
-          return;
-        }
+        const uniqueDesc = Array.from(new Set(indices)).sort((a, b) => b - a);
+        if (uniqueDesc.length === 0) return;
 
-        const lines = contents.split('\n');
+        await this._mutateTodoLines(
+          false,
+          (lines) => {
+            const blocks = splitTodoBlocks(lines);
+            const completedBehavior = this._settings.get_string('completed-behavior');
+            let changed = false;
 
-        let taskIndex = 0;
-        for (let i = 0; i < lines.length; i++) {
-          if (lines[i].trim().length > 0) {
-            if (taskIndex === index) {
-              const completedBehavior = this._settings.get_string('completed-behavior');
+            for (const index of uniqueDesc) {
+              const block = blocks[index];
+              if (!block) continue;
+              changed = true;
 
+              const lineCount = block.endLine - block.startLine + 1;
               if (completedBehavior === 'delete') {
-                lines.splice(i, 1);
+                lines.splice(block.startLine, lineCount);
+                this._remapExpandedAfterDelete(index);
               } else {
-                const lineTrimmed = lines[i].trim();
-                if (lineTrimmed.startsWith('x ')) {
-                  lines[i] = lineTrimmed.slice(2);
-                } else {
-                  lines[i] = 'x ' + lineTrimmed;
-                }
+                const firstLine = lines[block.startLine];
+                const leadingWs = firstLine.match(/^[\t ]*/)?.[0] ?? '';
+                const firstTrimmed = firstLine.trimStart();
+                lines[block.startLine] = firstTrimmed.startsWith('x ')
+                  ? `${leadingWs}${firstTrimmed.slice(2)}`
+                  : `${leadingWs}x ${firstTrimmed}`;
               }
-              break;
             }
-            taskIndex++;
-          }
-        }
 
-        const newContents = lines.join('\n');
-        await this._writeTodoFile(this._filePath, newContents);
+            return changed ? lines : null;
+          },
+          skipRender,
+        );
       } catch (err) {
         logError('[TodoWidget] Error toggling task completed:', err);
       }
     }
 
-    private async _clearCompletedTasks(): Promise<void> {
+    private async _editTask(index: number, newText: string): Promise<void> {
       try {
-        const file = Gio.File.new_for_path(this._filePath);
-        let contents = '';
-        try {
-          const [success, rawContents] = await loadFileContentsAsync(file);
-          if (!success) return;
-          const decoder = new TextDecoder('utf-8');
-          contents = decoder.decode(rawContents);
-        } catch (err: any) {
-          if (err.code !== Gio.IOErrorEnum.NOT_FOUND) {
-            logError('[TodoWidget] Error reading file for clear completed:', err);
-          }
-          return;
-        }
+        const updated = await this._mutateTodoLines(false, (lines) => {
+          const blocks = splitTodoBlocks(lines);
+          const block = blocks[index];
+          if (!block) return null;
 
-        const lines = contents.split('\n');
-        const newLines = lines.filter((line) => {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('x ')) {
-            return true;
+          const wasCompleted = block.rawText.trim().startsWith('x ');
+          const cleaned = newText.trim();
+          const finalBlockText =
+            wasCompleted && !cleaned.startsWith('x ') ? `x ${cleaned}` : cleaned;
+          const replacementLines = finalBlockText.length > 0 ? finalBlockText.split('\n') : [];
+          lines.splice(
+            block.startLine,
+            block.endLine - block.startLine + 1,
+            ...replacementLines,
+          );
+          if (replacementLines.length === 0) {
+            this._remapExpandedAfterDelete(index);
           }
-          if (this._selectedProject === '__all__') {
-            return false;
-          }
-          const projectMatches = trimmed.match(/(?:^|\s)[#+]([A-Za-z0-9_\-]+)/g);
-          const projects = projectMatches
-            ? projectMatches.map((m) => m.trim().replace(/^[#+]/, ''))
-            : [];
-          if (this._selectedProject === '__inbox__') {
-            return projects.length > 0;
-          }
-          return !projects.includes(this._selectedProject);
+          return lines;
         });
+        if (!updated) {
+          await this._updateTodoList();
+        }
+      } catch (err) {
+        logError('[TodoWidget] Error editing task:', err);
+        this._renderTasks();
+      }
+    }
 
-        const newContents = newLines.join('\n');
-        await this._writeTodoFile(this._filePath, newContents);
+    private async _reorderTask(
+      fromTaskIndex: number,
+      targetTaskIndex: number,
+      placeAfter: boolean,
+    ): Promise<void> {
+      try {
+        await this._mutateTodoLines(false, (lines) => {
+          const blocks = splitTodoBlocks(lines);
+          if (
+            fromTaskIndex < 0 ||
+            fromTaskIndex >= blocks.length ||
+            targetTaskIndex < 0 ||
+            targetTaskIndex >= blocks.length ||
+            fromTaskIndex === targetTaskIndex
+          ) {
+            return null;
+          }
+
+          const fromBlock = blocks[fromTaskIndex];
+          const targetBlock = blocks[targetTaskIndex];
+          const fromCount = fromBlock.endLine - fromBlock.startLine + 1;
+          const movedLines = lines.splice(fromBlock.startLine, fromCount);
+
+          let insertLine = placeAfter ? targetBlock.endLine + 1 : targetBlock.startLine;
+          if (fromBlock.startLine < targetBlock.startLine) {
+            insertLine -= fromCount;
+          }
+          lines.splice(insertLine, 0, ...movedLines);
+
+          let newTaskIdx = targetTaskIndex;
+          if (fromTaskIndex < targetTaskIndex) newTaskIdx -= 1;
+          if (placeAfter) newTaskIdx += 1;
+          this._remapExpandedAfterReorder(fromTaskIndex, newTaskIdx);
+          return lines;
+        });
+      } catch (err) {
+        logError('[TodoWidget] Error reordering task:', err);
+      }
+    }
+
+    private async _clearCompletedTasks(): Promise<boolean> {
+      try {
+        return await this._mutateTodoLines(false, (lines) => {
+          const blocks = splitTodoBlocks(lines);
+          const lineRangesToDelete: { startLine: number; count: number }[] = [];
+
+          for (const block of blocks) {
+            const trimmed = block.rawText.trim();
+            if (!trimmed.startsWith('x ')) {
+              continue;
+            }
+            let shouldDelete = false;
+            if (this._selectedProject === '__all__') {
+              shouldDelete = true;
+            } else {
+              const rawTaskText = trimmed.slice(2).trimStart();
+              const extracted = splitTaskNote(rawTaskText);
+              const sourceForProjects = extracted.outsideText;
+              const projectMatches = sourceForProjects.match(
+                /(?:^|\s)(?<![\\/])[#+]([A-Za-z0-9_\-]+)/g,
+              );
+              const projects = projectMatches
+                ? projectMatches.map((m) => m.trim().replace(/^[#+]/, ''))
+                : [];
+              if (this._selectedProject === '__inbox__') {
+                shouldDelete = projects.length === 0;
+              } else {
+                shouldDelete = projects.includes(this._selectedProject);
+              }
+            }
+            if (shouldDelete) {
+              lineRangesToDelete.push({
+                startLine: block.startLine,
+                count: block.endLine - block.startLine + 1,
+              });
+            }
+          }
+
+          if (lineRangesToDelete.length === 0) return null;
+
+          for (let i = lineRangesToDelete.length - 1; i >= 0; i--) {
+            const range = lineRangesToDelete[i];
+            lines.splice(range.startLine, range.count);
+          }
+          this._expandedNotes.clear();
+          return lines;
+        });
       } catch (err) {
         logError('[TodoWidget] Error clearing completed tasks:', err);
+        return false;
       }
     }
 
@@ -1229,6 +2630,8 @@ const TodoWidget = GObject.registerClass(
           (styleClass.includes('button') ||
             styleClass.includes('checkbox') ||
             styleClass.includes('entry') ||
+            styleClass.includes('drag-handle') ||
+            styleClass.includes('note-toggle') ||
             styleClass.includes('project'))
         ) {
           return true;
@@ -1243,14 +2646,35 @@ const TodoWidget = GObject.registerClass(
         return Clutter.EVENT_PROPAGATE;
       }
 
-      if (this._settings.get_boolean('lock-position')) {
-        return Clutter.EVENT_PROPAGATE;
-      }
-
       const [x, y] = event.get_coords();
 
       // Find the clicked actor under the cursor using global stage picking
       let actor: any = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
+
+      if (this._editingTaskIndex !== null) {
+        let check: any = actor;
+        let inEditEntry = false;
+        let isInteractiveActor = false;
+        while (check && check !== this) {
+          const sc =
+            typeof check.get_style_class_name === 'function' ? check.get_style_class_name() : '';
+          if (sc && sc.includes('todo-edit-entry')) {
+            inEditEntry = true;
+            break;
+          }
+          if (this._isInteractive(check)) {
+            isInteractiveActor = true;
+          }
+          check = check.get_parent();
+        }
+        if (!inEditEntry && !isInteractiveActor) {
+          this._cancelEditTask();
+        }
+      }
+
+      if (this._settings.get_boolean('lock-position')) {
+        return Clutter.EVENT_PROPAGATE;
+      }
 
       // Bypass dragging if clicking interactive controls
       while (actor && actor !== this) {
@@ -1303,6 +2727,18 @@ const TodoWidget = GObject.registerClass(
     }
 
     destroy(): void {
+      this._destroyed = true;
+      this._flushPendingToggles(true);
+      this._endTaskDrag(false);
+      this._releaseShortcutSession();
+      this._hideTooltip();
+      if (this._tooltipLabel) {
+        this._tooltipLabel.remove_all_transitions();
+        const p = this._tooltipLabel.get_parent();
+        if (p) p.remove_child(this._tooltipLabel);
+        this._tooltipLabel.destroy();
+        this._tooltipLabel = null;
+      }
       this._clearTimer();
       if (this._fileMonitor) {
         (this._fileMonitor as any).disconnectObject(this);
@@ -1311,6 +2747,7 @@ const TodoWidget = GObject.registerClass(
       }
       this._settings.disconnectObject(this);
       this.destroy_all_children();
+      this._hideTooltip();
       super.destroy();
     }
   },
@@ -1320,22 +2757,39 @@ export default class TodoWidgetExtension extends Extension {
   private _widget: InstanceType<typeof TodoWidget> | null = null;
   private _settings: any = null;
   private _alwaysOnTopId: number = 0;
+  private _tempElevated = false;
 
   enable(): void {
     this._settings = this.getSettings();
-    this._widget = new TodoWidget(this._settings);
-    this._attachWidget();
-
-    this._alwaysOnTopId = this._settings.connect('changed::always-on-top', () => {
+    this._widget = new TodoWidget(this._settings, (elevate: boolean) => {
+      if (this._tempElevated === elevate) return;
+      this._tempElevated = elevate;
       this._detachWidget();
       this._attachWidget();
     });
+    this._attachWidget();
+
+    this._alwaysOnTopId = this._settings.connect('changed::always-on-top', () => {
+      this._tempElevated = false;
+      this._detachWidget();
+      this._attachWidget();
+    });
+
+    Main.wm.addKeybinding(
+      'shortcut-add-task',
+      this._settings,
+      Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+      Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+      () => {
+        this._widget?.openAddBoxFromShortcut();
+      },
+    );
   }
 
   private _attachWidget(): void {
     if (!this._widget || !this._settings) return;
 
-    const alwaysOnTop = this._settings.get_boolean('always-on-top');
+    const alwaysOnTop = this._settings.get_boolean('always-on-top') || this._tempElevated;
     if (alwaysOnTop) {
       Main.layoutManager.addTopChrome(this._widget, {
         affectsStruts: false,
@@ -1360,17 +2814,20 @@ export default class TodoWidgetExtension extends Extension {
   }
 
   disable(): void {
+    Main.wm.removeKeybinding('shortcut-add-task');
+
     if (this._settings && this._alwaysOnTopId) {
       this._settings.disconnect(this._alwaysOnTopId);
       this._alwaysOnTopId = 0;
     }
 
-    this._detachWidget();
-
+    this._tempElevated = false;
     if (this._widget) {
-      this._widget.destroy();
+      const widget = this._widget;
       this._widget = null;
+      widget.destroy();
     }
+    this._detachWidget();
 
     this._settings = null;
   }

@@ -17,6 +17,26 @@
       <default>14</default>
       <summary>Font size of the labels in pixels</summary>
     </key>
+    <key name="widget-max-width" type="i">
+      <default>420</default>
+      <summary>Maximum width of the widget in pixels</summary>
+    </key>
+    <key name="wrap-tasks" type="b">
+      <default>true</default>
+      <summary>Wrap long task lines instead of truncating</summary>
+    </key>
+    <key name="show-badges" type="b">
+      <default>true</default>
+      <summary>Show styled badges for priorities and due dates</summary>
+    </key>
+    <key name="enable-animations" type="b">
+      <default>true</default>
+      <summary>Enable smooth UI animations</summary>
+    </key>
+    <key name="shortcut-add-task" type="as">
+      <default>['&lt;Super&gt;&lt;Alt&gt;t']</default>
+      <summary>Global keyboard shortcut to open the add task input</summary>
+    </key>
     <key name="todo-file-path" type="s"><default>'~/todo.txt'</default></key>
     <key name="update-interval" type="i"><default>5000</default></key>
     

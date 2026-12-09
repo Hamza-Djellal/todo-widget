@@ -37,6 +37,7 @@
     padding: 4px;
     border: none;
     color: inherit;
+    transition-duration: 150ms;
 }
 
 .todo-header-button:hover {
@@ -53,14 +54,15 @@
 
 /* Task items list container */
 .todo-tasks-list {
-    spacing: 6px;
+    spacing: 4px;
 }
 
 /* Single task row */
 .todo-task-row {
-    spacing: 8px;
-    padding: 4px 8px;
+    spacing: 6px;
+    padding: 5px 6px;
     border-radius: 8px;
+    transition-duration: 150ms;
 }
 
 .todo-task-row:hover {
@@ -71,12 +73,93 @@
     background-color: rgba(0, 0, 0, 0.04);
 }
 
+.todo-task-row.dragging {
+    opacity: 0.35;
+    background-color: rgba(53, 132, 228, 0.14);
+}
+
+/* Drag handle & inline edit button */
+.todo-drag-handle {
+    background-color: transparent;
+    border: none;
+    padding: 2px;
+    margin-top: 2px;
+    border-radius: 4px;
+    opacity: 0.22;
+    transition-duration: 150ms;
+}
+
+.todo-task-row:hover .todo-drag-handle {
+    opacity: 0.65;
+}
+
+.todo-drag-handle:hover {
+    opacity: 1;
+    background-color: rgba(255, 255, 255, 0.1);
+}
+
+.todo-widget-container.light .todo-drag-handle:hover {
+    background-color: rgba(0, 0, 0, 0.08);
+}
+
+.todo-edit-button {
+    background-color: transparent;
+    border: none;
+    padding: 3px;
+    border-radius: 5px;
+    opacity: 0.25;
+    transition-duration: 150ms;
+}
+
+.todo-task-row:hover .todo-edit-button {
+    opacity: 0.75;
+}
+
+.todo-edit-button:hover {
+    opacity: 1;
+    background-color: rgba(255, 255, 255, 0.12);
+}
+
+.todo-widget-container.light .todo-edit-button:hover {
+    background-color: rgba(0, 0, 0, 0.08);
+}
+
+/* Drop insertion indicator bar */
+.todo-drop-indicator {
+    height: 3px;
+    background-color: #3584e4;
+    border-radius: 2px;
+    margin: 2px 4px;
+    box-shadow: 0 0 6px rgba(53, 132, 228, 0.75);
+}
+
+/* Floating preview pill during task drag */
+.todo-drag-ghost {
+    background-color: rgba(30, 30, 30, 0.92);
+    border: 1px solid rgba(53, 132, 228, 0.7);
+    border-radius: 8px;
+    padding: 4px 10px;
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+
 /* Task Checkbox */
 .todo-checkbox {
     background-color: transparent;
     border: none;
     padding: 0;
-    margin: 0;
+    margin: 2px 0 0 0;
+}
+
+/* Task text + notes layout */
+.todo-task-content {
+    spacing: 3px;
+}
+
+.todo-task-main-line {
+    spacing: 6px;
 }
 
 /* Task labels */
@@ -90,8 +173,136 @@
     opacity: 0.5;
 }
 
-/* Text Entry for adding tasks */
-.todo-add-entry {
+.todo-task-note {
+    font-size: 11px;
+    opacity: 0.72;
+}
+
+.todo-task-note-completed {
+    font-size: 11px;
+    text-decoration: line-through;
+    opacity: 0.38;
+}
+
+.todo-task-note-box {
+    border-left: 2px solid rgba(255, 255, 255, 0.22);
+    padding-left: 8px;
+    margin-top: 2px;
+}
+
+.todo-widget-container.light .todo-task-note-box {
+    border-left: 2px solid rgba(0, 0, 0, 0.2);
+}
+
+.todo-note-toggle {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: none;
+    border-radius: 5px;
+    padding: 1px 7px;
+    margin-top: 2px;
+    font-size: 10px;
+    font-weight: 600;
+    opacity: 0.8;
+    transition-duration: 150ms;
+}
+
+.todo-note-toggle:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    opacity: 1;
+}
+
+.todo-widget-container.light .todo-note-toggle {
+    background-color: rgba(0, 0, 0, 0.07);
+}
+
+.todo-widget-container.light .todo-note-toggle:hover {
+    background-color: rgba(0, 0, 0, 0.14);
+}
+
+/* Priority & Due Date Badges */
+.todo-badge {
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+.todo-priority-a {
+    background-color: rgba(230, 69, 83, 0.24);
+    color: #ff7b89;
+    border: 1px solid rgba(230, 69, 83, 0.45);
+}
+
+.todo-priority-b {
+    background-color: rgba(245, 169, 127, 0.22);
+    color: #f5a97f;
+    border: 1px solid rgba(245, 169, 127, 0.45);
+}
+
+.todo-priority-c {
+    background-color: rgba(53, 132, 228, 0.22);
+    color: #78aeed;
+    border: 1px solid rgba(53, 132, 228, 0.45);
+}
+
+.todo-priority-other {
+    background-color: rgba(180, 150, 240, 0.2);
+    color: #c9b2f8;
+    border: 1px solid rgba(180, 150, 240, 0.4);
+}
+
+.todo-due-overdue {
+    background-color: rgba(230, 69, 83, 0.24);
+    color: #ff7b89;
+    border: 1px solid rgba(230, 69, 83, 0.45);
+}
+
+.todo-due-today {
+    background-color: rgba(245, 169, 127, 0.22);
+    color: #f5a97f;
+    border: 1px solid rgba(245, 169, 127, 0.45);
+}
+
+.todo-due-soon {
+    background-color: rgba(53, 132, 228, 0.22);
+    color: #78aeed;
+    border: 1px solid rgba(53, 132, 228, 0.45);
+}
+
+.todo-due-upcoming {
+    background-color: rgba(255, 255, 255, 0.1);
+    color: rgba(255, 255, 255, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.todo-widget-container.light .todo-priority-a,
+.todo-widget-container.light .todo-due-overdue {
+    color: #b81d2c;
+}
+
+.todo-widget-container.light .todo-priority-b,
+.todo-widget-container.light .todo-due-today {
+    color: #a84e00;
+}
+
+.todo-widget-container.light .todo-priority-c,
+.todo-widget-container.light .todo-due-soon {
+    color: #1c5fb8;
+}
+
+.todo-widget-container.light .todo-priority-other {
+    color: #6a3ab2;
+}
+
+.todo-widget-container.light .todo-due-upcoming {
+    background-color: rgba(0, 0, 0, 0.06);
+    color: rgba(0, 0, 0, 0.72);
+    border: 1px solid rgba(0, 0, 0, 0.14);
+}
+
+/* Text Entry for adding and editing tasks */
+.todo-add-entry,
+.todo-edit-entry {
     background-color: rgba(0, 0, 0, 0.2);
     border: 1px solid rgba(255, 255, 255, 0.1);
     border-radius: 8px;
@@ -99,18 +310,39 @@
     color: #ffffff;
     caret-color: #3584e4; /* GNOME Accent Blue */
     font-size: 13px;
+}
+
+.todo-add-entry {
     margin-top: 8px;
 }
 
-.todo-widget-container.light .todo-add-entry {
+.todo-edit-entry {
+    padding: 4px 8px;
+}
+
+.todo-widget-container.light .todo-add-entry,
+.todo-widget-container.light .todo-edit-entry {
     background-color: rgba(255, 255, 255, 0.8);
     border: 1px solid rgba(0, 0, 0, 0.15);
     color: #000000;
 }
 
-.todo-add-entry:focus {
+.todo-add-entry:focus,
+.todo-edit-entry:focus {
     border-color: #3584e4;
     box-shadow: inset 0 0 0 1px #3584e4;
+}
+
+/* Floating tooltip pill */
+.todo-tooltip {
+    background-color: rgba(24, 24, 24, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 6px;
+    padding: 4px 9px;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
 /* Body container with two columns */
