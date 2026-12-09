@@ -1694,15 +1694,23 @@ const TodoWidget = GObject.registerClass(
           });
           let editEntryAlive = true;
           let editBlurTimeoutId: number | null = null;
+          let editFocusIdleId: number | null = null;
           const clearEditBlurTimer = () => {
             if (editBlurTimeoutId !== null) {
               GLib.source_remove(editBlurTimeoutId);
               editBlurTimeoutId = null;
             }
           };
+          const clearEditFocusIdle = () => {
+            if (editFocusIdleId !== null) {
+              GLib.source_remove(editFocusIdleId);
+              editFocusIdleId = null;
+            }
+          };
           editEntry.connect('destroy', () => {
             editEntryAlive = false;
             clearEditBlurTimer();
+            clearEditFocusIdle();
           });
           editEntry.clutter_text.connect('key-focus-out', () => {
             clearEditBlurTimer();
@@ -1740,7 +1748,8 @@ const TodoWidget = GObject.registerClass(
           editEntry.set_text(task.editableText);
           row.add_child(editEntry);
 
-          GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+          editFocusIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            editFocusIdleId = null;
             if (editEntryAlive && editEntry.get_stage()) {
               editEntry.clutter_text.grab_key_focus();
             }
@@ -2823,11 +2832,10 @@ export default class TodoWidgetExtension extends Extension {
 
     this._tempElevated = false;
     if (this._widget) {
-      const widget = this._widget;
+      this._detachWidget();
+      this._widget.destroy();
       this._widget = null;
-      widget.destroy();
     }
-    this._detachWidget();
 
     this._settings = null;
   }
